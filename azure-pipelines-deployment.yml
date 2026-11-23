@@ -1,0 +1,297 @@
+# Upload-triggered deployment pipeline for Admin Panel > Deployment.
+# Pipeline is configured in Azure DevOps to point at this YAML file.
+trigger: none
+pr: none
+pool:
+  vmImage: ubuntu-latest
+
+parameters:
+- name: uploadId
+  type: string
+  default: ''
+- name: filename
+  type: string
+  default: 'application.zip'
+- name: targetEnvironment
+  type: string
+  default: DEV
+  values: [DEV, TEST, PROD]
+
+variables:
+  sourceDownloadToken: '' # Trigger API overrides this as a secret pipeline variable.
+  deploymentLocation: $(AZURE_DEPLOY_LOCATION)
+
+stages:
+- stage: Scan
+  displayName: Source validation and security scans
+  jobs:
+  - job: ScanSource
+    steps:
+    - checkout: self
+    - bash: |
+        set -euo pipefail
+        curl --fail --silent --show-error -X POST "${CALLBACK_BASE}/api/admin/deployment/stage/${UPLOAD_ID}" -H "Authorization: Bearer ${SOURCE_TOKEN}" -H "Content-Type: application/json" -d '{"stage":"scanning","message":"Downloading source and running security scanners"}' >/dev/null
+        mkdir -p "$(Pipeline.Workspace)/source" "$(Pipeline.Workspace)/reports"
+        curl --fail --silent --show-error --location \
+          -H "Authorization: Bearer ${SOURCE_TOKEN}" \
+          "$(DEPLOY_CALLBACK_BASE_URL)/api/admin/deployment/source/${UPLOAD_ID}" \
+          --output "$(Pipeline.Workspace)/source/source.zip"
+        python3 - <<'PY'
+        import zipfile, os
+        zpath=os.path.join(os.environ['PIPELINE_WORKSPACE'],'source','source.zip')
+        out=os.path.join(os.environ['PIPELINE_WORKSPACE'],'source','unpacked')
+        os.makedirs(out,exist_ok=True)
+        with zipfile.ZipFile(zpath) as z:
+          for info in z.infolist():
+            name=info.filename.replace('\\','/')
+            if name.startswith('/') or any(part=='..' for part in name.split('/')):
+              raise SystemExit(f'Unsafe ZIP path rejected: {name}')
+            if info.file_size > 150*1024*1024:
+              raise SystemExit(f'ZIP entry too large: {name}')
+            if (info.external_attr >> 16) & 0o170000 == 0o120000:
+              raise SystemExit(f'Symlink entry rejected: {name}')
+          if len(z.infolist()) > 10000:
+            raise SystemExit('ZIP contains too many entries (limit 10000)')
+          if sum(info.file_size for info in z.infolist()) > 500*1024*1024:
+            raise SystemExit('ZIP expanded size exceeds 500 MB limit')
+          z.extractall(out)
+        print('ZIP safely extracted')
+        PY
+        echo "##vso[task.setvariable variable=SRC_DIR]$(Pipeline.Workspace)/source/unpacked"
+      displayName: Download and safely validate uploaded source
+      env:
+        UPLOAD_ID: ${{ parameters.uploadId }}
+        SOURCE_TOKEN: $(sourceDownloadToken)
+        PIPELINE_WORKSPACE: $(Pipeline.Workspace)
+        CALLBACK_BASE: $(DEPLOY_CALLBACK_BASE_URL)
+
+    - bash: |
+        set -euo pipefail
+        SRC="$(Pipeline.Workspace)/source/unpacked"
+        REPORTS="$(Pipeline.Workspace)/reports"
+        set +e
+        docker run --rm -v "$SRC:/scan:ro" -v "$REPORTS:/reports" zricethezav/gitleaks:v8.24.3 detect --source=/scan --report-format=json --report-path=/reports/gitleaks.json --no-git
+        GL_EXIT=$?
+        set -e
+        if [ "$GL_EXIT" -gt 1 ] || [ ! -s "$REPORTS/gitleaks.json" ]; then echo 'Gitleaks execution/report failure; blocking pipeline.'; exit 1; fi
+        docker run --rm -v "$SRC:/scan:ro" -v "$REPORTS:/reports" aquasecurity/trivy:0.58.2 fs --exit-code 0 --scanners vuln,misconfig,secret --severity CRITICAL,HIGH,MEDIUM,LOW --format json --output /reports/trivy.json /scan
+        test -s "$REPORTS/trivy.json" || { echo 'Trivy report missing; blocking pipeline.'; exit 1; }
+        docker run --rm -v "$SRC:/src:ro" -v "$REPORTS:/reports" semgrep/semgrep:1.100.0 scan --config auto --json --output /reports/semgrep.json /src
+        test -s "$REPORTS/semgrep.json" || { echo 'Semgrep report missing; blocking pipeline.'; exit 1; }
+        set +e
+        docker run --rm -v "$(Build.SourcesDirectory)/deployment/bicep:/iac:ro" -v "$REPORTS:/reports" bridgecrew/checkov:3.2.0 --file /iac/appservice.bicep --framework bicep --output json --output-file /reports/checkov.json
+        CK_EXIT=$?
+        set -e
+        if [ "$CK_EXIT" -gt 1 ] || [ ! -s "$REPORTS/checkov.json" ]; then echo 'Checkov execution/report failure; blocking pipeline.'; exit 1; fi
+        python3 - <<'PY'
+        import json, os
+        reports=os.path.join(os.environ['PIPELINE_WORKSPACE'],'reports')
+        findings=[]; counts={'CRITICAL':0,'HIGH':0,'MEDIUM':0,'LOW':0}
+        def add(scanner,sev,title,file=''):
+          s=str(sev or 'UNKNOWN').upper(); counts[s]=counts.get(s,0)+1
+          findings.append({'scanner':scanner,'severity':s,'title':str(title)[:220],'file':str(file)[:300]})
+        try:
+          for x in json.load(open(os.path.join(reports,'gitleaks.json'))): add('Gitleaks','CRITICAL',x.get('Description') or x.get('RuleID'),x.get('File'))
+        except Exception as e: raise SystemExit('Gitleaks report parsing failed; scan gate cannot pass: '+str(e))
+        try:
+          t=json.load(open(os.path.join(reports,'trivy.json')))
+          for r in t.get('Results',[]) or []:
+            for v in r.get('Vulnerabilities',[]) or []: add('Trivy',v.get('Severity'),f"{v.get('VulnerabilityID')} {v.get('Title') or v.get('PkgName')}",r.get('Target'))
+            for m in r.get('Misconfigurations',[]) or []: add('Trivy IaC',m.get('Severity'),m.get('Title'),r.get('Target'))
+            for s in r.get('Secrets',[]) or []: add('Trivy Secrets',s.get('Severity'),s.get('Title') or s.get('RuleID'),r.get('Target'))
+        except Exception as e: raise SystemExit('Trivy report parsing failed; scan gate cannot pass: '+str(e))
+        try:
+          sm=json.load(open(os.path.join(reports,'semgrep.json')))
+          for x in sm.get('results',[]) or []:
+            raw=str(x.get('extra',{}).get('severity','MEDIUM')).upper(); sev={'ERROR':'HIGH','WARNING':'MEDIUM','INFO':'LOW'}.get(raw,raw); add('Semgrep',sev,x.get('check_id'),x.get('path'))
+        except Exception as e: raise SystemExit('Semgrep report parsing failed; scan gate cannot pass: '+str(e))
+        try:
+          ck=json.load(open(os.path.join(reports,'checkov.json')))
+          for x in ck.get('results',{}).get('failed_checks',[]) or []: add('Checkov IaC',x.get('severity','HIGH'),x.get('check_id') or x.get('check_name'),x.get('file_path'))
+        except Exception as e: raise SystemExit('Checkov report parsing failed; scan gate cannot pass: '+str(e))
+        json.dump({'findings':findings,'counts':counts},open(os.path.join(reports,'summary.json'),'w'))
+        print('Scan summary counts:',counts)
+        PY
+        # A CRITICAL finding blocks continuation even if the UI offers a waiver for other severities.
+        python3 - <<'PY'
+        import json, os, urllib.request
+        reports=os.path.join(os.environ['PIPELINE_WORKSPACE'],'reports')
+        s=json.load(open(os.path.join(reports,'summary.json')))
+        payload=json.dumps({'findings':s['findings'],'counts':s['counts'],'scanners':{'gitleaks':True,'trivy':True,'semgrep':True,'checkov':True},'gate':'critical-block' if s['counts'].get('CRITICAL',0)>0 else 'user-decision'}).encode()
+        url=f"{os.environ['CALLBACK_BASE']}/api/admin/deployment/scan-result/{os.environ['UPLOAD_ID']}"
+        req=urllib.request.Request(url,data=payload,headers={'Content-Type':'application/json','Authorization':'Bearer '+os.environ['SOURCE_TOKEN']},method='POST')
+        with urllib.request.urlopen(req,timeout=30) as r: print('Scan callback:',r.status)
+        stage_payload=json.dumps({'stage':'security-gate','message':'Security report posted; awaiting Admin Panel decision'}).encode()
+        stage_url=f"{os.environ['CALLBACK_BASE']}/api/admin/deployment/stage/{os.environ['UPLOAD_ID']}"
+        stage_req=urllib.request.Request(stage_url,data=stage_payload,headers={'Content-Type':'application/json','Authorization':'Bearer '+os.environ['SOURCE_TOKEN']},method='POST')
+        with urllib.request.urlopen(stage_req,timeout=30) as r: print('Gate stage callback:',r.status)
+        PY
+      displayName: Run Gitleaks, Trivy and Semgrep and publish scan summary
+      env:
+        PIPELINE_WORKSPACE: $(Pipeline.Workspace)
+        CALLBACK_BASE: $(DEPLOY_CALLBACK_BASE_URL)
+        UPLOAD_ID: ${{ parameters.uploadId }}
+        SOURCE_TOKEN: $(sourceDownloadToken)
+
+    - publish: $(Pipeline.Workspace)/reports
+      artifact: deployment-scan-reports
+      displayName: Publish scan reports
+    - publish: $(Pipeline.Workspace)/source/unpacked
+      artifact: deployment-source
+      displayName: Preserve validated source for deployment stage
+
+- stage: SecurityDecision
+  displayName: Wait for Admin Panel security decision
+  dependsOn: Scan
+  jobs:
+  - job: WaitForDecision
+    timeoutInMinutes: 360
+    steps:
+    - checkout: none
+    - bash: |
+        set -euo pipefail
+        curl --fail --silent --show-error -X POST "${CALLBACK_BASE}/api/admin/deployment/stage/${UPLOAD_ID}" -H "Authorization: Bearer ${SOURCE_TOKEN}" -H "Content-Type: application/json" -d '{"stage":"security-gate","message":"Waiting for Admin Panel decision"}' >/dev/null
+        for i in $(seq 1 360); do
+          response=$(curl --fail --silent --show-error "${CALLBACK_BASE}/api/admin/deployment/decision/${UPLOAD_ID}" -H "Authorization: Bearer ${SOURCE_TOKEN}")
+          critical=$(echo "$response" | python3 -c "import json,sys;print(int(json.load(sys.stdin).get('criticalCount',0)))")
+          if [ "$critical" -gt 0 ]; then echo "Critical findings detected ($critical); deployment is blocked."; exit 1; fi
+          decision=$(echo "$response" | python3 -c "import json,sys;print(json.load(sys.stdin).get('decision','pending'))")
+          if [ "$decision" = "continue" ]; then echo "Waiver accepted by Admin Panel."; exit 0; fi
+          if [ "$decision" = "fix" ]; then echo "User requested remediation; pipeline stopping."; exit 1; fi
+          sleep 60
+        done
+        echo "Timed out waiting for decision (6 hours)."; exit 1
+      displayName: Poll Admin Panel for security decision (up to 8 hours)
+      env:
+        CALLBACK_BASE: $(DEPLOY_CALLBACK_BASE_URL)
+        UPLOAD_ID: ${{ parameters.uploadId }}
+        SOURCE_TOKEN: $(sourceDownloadToken)
+
+- stage: ProductionApproval
+  displayName: Production approval (only for PROD uploads)
+  dependsOn: SecurityDecision
+  condition: and(succeeded('SecurityDecision'), eq('${{ parameters.targetEnvironment }}', 'PROD'))
+  jobs:
+  - job: ApproveProduction
+    pool: server
+    timeoutInMinutes: 1440
+    steps:
+    - task: ManualValidation@0
+      timeoutInMinutes: 1440
+      inputs:
+        notifyUsers: ''
+        instructions: 'Review the scan reports and infrastructure deployment details in the Azure DevOps run. Approve only if production deployment is authorized by your organization.'
+        onTimeout: reject
+
+- stage: InfrastructureAndDeploy
+  displayName: Provision Azure and deploy application
+  dependsOn:
+  - SecurityDecision
+  - ProductionApproval
+  condition: and(succeeded('SecurityDecision'), in(dependencies.ProductionApproval.result, 'Succeeded', 'Skipped'))
+  jobs:
+  - job: DeployApp
+    steps:
+    - checkout: self
+    - download: current
+      artifact: deployment-source
+    - bash: |
+        curl --fail --silent --show-error -X POST "${CALLBACK_BASE}/api/admin/deployment/stage/${UPLOAD_ID}" -H "Authorization: Bearer ${SOURCE_TOKEN}" -H "Content-Type: application/json" -d '{"stage":"build","message":"Building detected Node.js application"}' >/dev/null
+      env:
+        CALLBACK_BASE: $(DEPLOY_CALLBACK_BASE_URL)
+        UPLOAD_ID: ${{ parameters.uploadId }}
+        SOURCE_TOKEN: $(sourceDownloadToken)
+      displayName: Mark pipeline stage as build
+    - bash: |
+        set -euo pipefail
+        SRC="$(Pipeline.Workspace)/deployment-source"
+        ROOT=$(find "$SRC" -type f -name package.json -not -path '*/node_modules/*' -print -quit | xargs -r dirname)
+        if [ -z "$ROOT" ]; then echo "Node.js application not detected. Initial automated deployment profile supports Node.js App Service."; exit 1; fi
+        cd "$ROOT"
+        if [ -f package-lock.json ]; then npm ci; else npm install --no-audit --no-fund; fi
+        if node -e "const p=require('./package.json');process.exit(p.scripts&&p.scripts.build?0:1)"; then npm run build; fi
+        STARTCMD=$(node -e "const p=require('./package.json'); if(p.scripts?.start) console.log('npm start'); else if(require('fs').existsSync('server.js')) console.log('node server.js'); else if(require('fs').existsSync('app.js')) console.log('node app.js'); else if(require('fs').existsSync('index.js')) console.log('node index.js'); else process.exit(2)")
+        echo "##vso[task.setvariable variable=startupCommand]$STARTCMD"
+        # Stage runtime files without Git metadata, secrets, caches or dependency folders; dependencies are reinstalled for production.
+        mkdir -p "$(Pipeline.Workspace)/appstage"
+        rsync -a --exclude='.git/' --exclude='node_modules/' --exclude='.env' --exclude='.env.*' --exclude='.genai-playground-incidents.json' --exclude='*.zip' --exclude='deployment-quarantine/' "$ROOT/" "$(Pipeline.Workspace)/appstage/"
+        cd "$(Pipeline.Workspace)/appstage"
+        if [ -f package-lock.json ]; then npm ci --omit=dev; else npm install --omit=dev --no-audit --no-fund; fi
+        # This repo layout uses root npm start -> server/, so ensure backend production dependencies are installed too.
+        if [ -f server/package.json ]; then cd server; if [ -f package-lock.json ]; then npm ci --omit=dev; else npm install --omit=dev --no-audit --no-fund; fi; cd ..; fi
+        zip -qr "$(Pipeline.Workspace)/app.zip" .
+      displayName: Detect/build Node app and stage production ZIP
+    - task: AzureCLI@2
+      displayName: Create resource group and App Service using Bicep
+      inputs:
+        azureSubscription: $(AZURE_DEPLOY_SERVICE_CONNECTION)
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: |
+          set -euo pipefail
+          curl --fail --silent --show-error -X POST "${CALLBACK_BASE}/api/admin/deployment/stage/${UPLOAD_ID}" -H "Authorization: Bearer ${SOURCE_TOKEN}" -H "Content-Type: application/json" -d '{"stage":"provisioning","message":"Creating resource group and Azure App Service infrastructure"}' >/dev/null
+          NAME=$(echo "${{ parameters.filename }}" | sed 's/\.zip$//' | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g' | cut -c1-25)
+          ENV=$(echo "${{ parameters.targetEnvironment }}" | tr '[:upper:]' '[:lower:]')
+          ID8=$(echo "${{ parameters.uploadId }}" | cut -c1-8)
+          RG="${AZURE_DEPLOY_RESOURCE_GROUP_PREFIX:-admin-deploy-rg}-${ENV}-${NAME}-${ID8}"
+          APP="${AZURE_WEBAPP_NAME_PREFIX:-admin-deploy}-${ENV}-${NAME}-${ID8}"
+          APP=$(echo "$APP" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g' | cut -c1-60)
+          DEPLOY_LOCATION="${DEPLOY_LOCATION:-eastus}"
+          az group create --name "$RG" --location "$DEPLOY_LOCATION" --tags managedBy=AdminDeploymentTab environment="${{ parameters.targetEnvironment }}" sourceUploadId="${{ parameters.uploadId }}" --output none
+          echo "Running Bicep what-if preview..."
+          az deployment group what-if --resource-group "$RG" --name "whatif-${{ parameters.uploadId }}" --template-file deployment/bicep/appservice.bicep --parameters appName="$APP" location="$DEPLOY_LOCATION" environmentName="${{ parameters.targetEnvironment }}" --result-format FullResourcePayloads
+          az deployment group create --resource-group "$RG" --name "deployment-${{ parameters.uploadId }}" --template-file deployment/bicep/appservice.bicep --parameters appName="$APP" location="$DEPLOY_LOCATION" environmentName="${{ parameters.targetEnvironment }}" --output json > deployment-output.json
+          echo "##vso[task.setvariable variable=deployedAppName]$APP"
+          echo "##vso[task.setvariable variable=deploymentResourceGroup]$RG"
+      env:
+        DEPLOY_LOCATION: $(deploymentLocation)
+        AZURE_DEPLOY_RESOURCE_GROUP_PREFIX: $(AZURE_DEPLOY_RESOURCE_GROUP_PREFIX)
+        AZURE_WEBAPP_NAME_PREFIX: $(AZURE_WEBAPP_NAME_PREFIX)
+        CALLBACK_BASE: $(DEPLOY_CALLBACK_BASE_URL)
+        UPLOAD_ID: ${{ parameters.uploadId }}
+        SOURCE_TOKEN: $(sourceDownloadToken)
+    - bash: |
+        curl --fail --silent --show-error -X POST "${CALLBACK_BASE}/api/admin/deployment/stage/${UPLOAD_ID}" -H "Authorization: Bearer ${SOURCE_TOKEN}" -H "Content-Type: application/json" -d '{"stage":"deploying","message":"Provisioning completed; deploying application package"}' >/dev/null
+      env:
+        CALLBACK_BASE: $(DEPLOY_CALLBACK_BASE_URL)
+        UPLOAD_ID: ${{ parameters.uploadId }}
+        SOURCE_TOKEN: $(sourceDownloadToken)
+      displayName: Update deployment status to application deployment
+    - task: AzureWebApp@1
+      displayName: Deploy package to newly provisioned App Service
+      inputs:
+        azureSubscription: $(AZURE_DEPLOY_SERVICE_CONNECTION)
+        appType: webAppLinux
+        appName: $(deployedAppName)
+        package: $(Pipeline.Workspace)/app.zip
+        runtimeStack: NODE|22-lts
+        startUpCommand: $(startupCommand)
+    - bash: |
+        set -euo pipefail
+        URL="https://$(deployedAppName).azurewebsites.net"
+        curl --fail --silent --show-error -X POST "${CALLBACK_BASE}/api/admin/deployment/stage/${UPLOAD_ID}" -H "Authorization: Bearer ${SOURCE_TOKEN}" -H "Content-Type: application/json" -d '{"stage":"smoke-test","message":"Running post-deployment availability checks"}' >/dev/null
+        STATUS=failed
+        for i in $(seq 1 30); do
+          if curl -fsS "$URL" >/dev/null; then STATUS=succeeded; break; fi
+          sleep 20
+        done
+        export DEPLOY_STATUS="$STATUS"
+        python3 - <<'PY'
+        import json, os, urllib.request
+        data=json.dumps({'status':os.environ['DEPLOY_STATUS'],'appName':os.environ['APP_NAME'],'appUrl':os.environ['APP_URL'],'resourceGroup':os.environ['RESOURCE_GROUP'],'message':'Smoke test passed' if os.environ['DEPLOY_STATUS']=='succeeded' else 'Smoke test failed'}).encode()
+        url=f"{os.environ['CALLBACK_BASE']}/api/admin/deployment/result/{os.environ['UPLOAD_ID']}"
+        req=urllib.request.Request(url,data=data,headers={'Content-Type':'application/json','Authorization':'Bearer '+os.environ['SOURCE_TOKEN']},method='POST')
+        try:
+          with urllib.request.urlopen(req,timeout=30) as r: print('Deployment result callback:',r.status)
+        except Exception as e: print('Callback warning:',e)
+        PY
+        if [ "$STATUS" != succeeded ]; then echo "Smoke test failed for $URL"; exit 1; fi
+        echo "Smoke test passed: $URL"
+      displayName: Post-deployment HTTP smoke test and result callback
+      env:
+        APP_NAME: $(deployedAppName)
+        APP_URL: https://$(deployedAppName).azurewebsites.net
+        RESOURCE_GROUP: $(deploymentResourceGroup)
+        CALLBACK_BASE: $(DEPLOY_CALLBACK_BASE_URL)
+        UPLOAD_ID: ${{ parameters.uploadId }}
+        SOURCE_TOKEN: $(sourceDownloadToken)
