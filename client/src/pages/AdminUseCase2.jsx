@@ -329,7 +329,7 @@ const AdminUseCase2 = () => {
       {activeTab === 'usage-cost' && <UsageCost {...tabProps} />}
       {activeTab === 'alerts' && <AlertsIncidents {...tabProps} />}
       {activeTab === 'configuration' && <Configuration {...tabProps} appsCount={apps.length} />}
-      {activeTab === 'deployment' && <Deployment adminFetch={adminFetch} />
+      {activeTab === 'deployment' && <Deployment adminFetch={adminFetch} />}
     </AdminLayout>
   );
 };
