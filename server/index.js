@@ -89,6 +89,72 @@ function readZipText(zipPath, entry) {
   }
 }
 
+
+function securityRemediation(title, scanner) {
+  const value = `${scanner} ${title}`.toLowerCase();
+  if (value.includes('environment file')) return {
+    risk: 'Environment files commonly expose API keys, connection strings, tenant information, credentials, and internal endpoints.',
+    recommendation: 'Remove .env/.env.* from the ZIP and repository, keep only .env.example placeholders, rotate every exposed credential, store secrets in Azure Key Vault or secret App Service settings, and re-scan the rebuilt package.',
+  };
+  if (value.includes('private key') || value.includes('certificate')) return {
+    risk: 'An exposed private key or certificate can enable authentication, signing, decryption, or service impersonation.',
+    recommendation: 'Remove the key/certificate from source and package, revoke and replace it, store the replacement in Azure Key Vault, grant access through Managed Identity/RBAC, and re-scan.',
+  };
+  if (value.includes('connection string')) return {
+    risk: 'A hard-coded connection string can provide direct access to databases or Azure services.',
+    recommendation: 'Rotate the credential, remove it from source and Git history, store it in Azure Key Vault or a secret App Service setting, use Managed Identity where supported, and re-scan.',
+  };
+  if (value.includes('api key')) return {
+    risk: 'A hard-coded API key can be copied and used outside the application, causing unauthorized access or cost exposure.',
+    recommendation: 'Revoke/rotate the key, remove it from source and history, store the replacement in Azure Key Vault, prefer Managed Identity/RBAC, and re-scan.',
+  };
+  if (value.includes('token') || value.includes('pat')) return {
+    risk: 'A hard-coded bearer token or PAT can allow impersonation within the token scopes.',
+    recommendation: 'Revoke the token immediately, issue a least-privilege replacement with expiry, remove it from source/Git history, store it in Key Vault or Azure DevOps secret variables, and re-scan.',
+  };
+  return {
+    risk: 'The finding can expose application data, credentials, or deployment integrity.',
+    recommendation: 'Review the affected file and detector, remove the insecure content, rotate any possibly exposed credential, use managed identity/secret storage, and re-scan.',
+  };
+}
+
+function xmlEscape(value) {
+  return String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+}
+
+function buildSecurityExcelXml(record) {
+  const summary = record.scanSummary || { counts: {}, findings: [], gate: 'unknown' };
+  const findings = Array.isArray(summary.findings) ? summary.findings : [];
+  const row = (cells) => `<Row>${cells.map((value) => `<Cell><Data ss:Type="String">${xmlEscape(value)}</Data></Cell>`).join('')}</Row>`;
+  const detailRows = findings.length
+    ? findings.map((finding, index) => row([
+        `F-${String(index + 1).padStart(3, '0')}`,
+        finding.severity || '',
+        finding.scanner || '',
+        finding.title || '',
+        finding.file || '',
+        finding.line || '',
+        finding.risk || securityRemediation(finding.title, finding.scanner).risk,
+        finding.recommendation || securityRemediation(finding.title, finding.scanner).recommendation,
+        finding.gateImpact || (['CRITICAL', 'HIGH'].includes(finding.severity) ? 'Requires remediation/approval before provisioning; infrastructure planning may continue.' : 'Review'),
+        finding.status || 'Open',
+      ])).join('')
+    : row(['', '', '', 'No detailed findings were recorded', '', '', '', 'No remediation required', '', 'Clear']);
+  return `<?xml version="1.0"?><?mso-application progid="Excel.Sheet"?>
+<Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet">
+<Styles><Style ss:ID="Header"><Font ss:Bold="1" ss:Color="#FFFFFF"/><Interior ss:Color="#0B3B8F" ss:Pattern="Solid"/></Style></Styles>
+<Worksheet ss:Name="Summary"><Table>
+${row(['Security Findings Export', ''])}
+${row(['Application', record.applicationName || ''])}${row(['Source package', record.filename || ''])}${row(['Upload ID', record.uploadId || ''])}${row(['Target Environment', record.targetEnvironment || ''])}${row(['Security Gate', summary.gate || 'unknown'])}
+${row(['Critical', summary.counts?.CRITICAL || 0])}${row(['High', summary.counts?.HIGH || 0])}${row(['Medium', summary.counts?.MEDIUM || 0])}${row(['Low', summary.counts?.LOW || 0])}
+${row(['Infrastructure planning', 'Allowed. Findings are advisory for planning; provisioning must remain approval-controlled.'])}
+</Table></Worksheet>
+<Worksheet ss:Name="Findings"><Table>
+<Row ss:StyleID="Header">${['Finding ID','Severity','Scanner','Exact issue','Affected file','Line','Why this is a risk','Recommended remediation','Gate impact','Status'].map((v)=>`<Cell><Data ss:Type="String">${v}</Data></Cell>`).join('')}</Row>
+${detailRows}
+</Table></Worksheet></Workbook>`;
+}
+
 function analyzeDeploymentZip(zipPath) {
   const entries = listZipEntries(zipPath);
   if (!entries.length) throw new Error('ZIP contains no files');
@@ -179,7 +245,7 @@ function analyzeDeploymentZip(zipPath) {
   }
 
   const findings = [];
-  const addFinding = (severity, scanner, title, file = '') => findings.push({ severity, scanner, title, file });
+  const addFinding = (severity, scanner, title, file = '', line = '') => { const remediation = securityRemediation(title, scanner); findings.push({ severity, scanner, title, file, line, risk: remediation.risk, recommendation: remediation.recommendation, gateImpact: ['CRITICAL', 'HIGH'].includes(severity) ? 'Requires remediation/approval before provisioning; infrastructure planning may continue.' : 'Review', status: 'Open' }); };
   for (const entry of entries) {
     const base = path.basename(entry).toLowerCase();
     if (/^\.env($|\.)/.test(base) && base !== '.env.example') addFinding('HIGH', 'file-policy', 'Environment file included in package', entry);
@@ -203,7 +269,7 @@ function analyzeDeploymentZip(zipPath) {
   if (!minimumSku) unresolved.push('App Service sizing could not be derived because runtime/OS analysis is incomplete.');
   if (services.azureOpenAI && !recommendedModel) unresolved.push('AI usage exists but no model recommendation could be derived.');
   const analysisStatus = unresolved.length ? 'needs-review' : 'complete';
-  const infrastructureGate = securityGate === 'passed' && analysisStatus === 'complete' ? 'passed' : 'blocked';
+  const infrastructureGate = analysisStatus === 'complete' ? 'passed' : 'blocked';
 
   return {
     analyzedAt: new Date().toISOString(),
@@ -370,6 +436,17 @@ app.get('/api/admin/deployment/uploads', requireEntraAuth, async (req, res) => {
   res.json(deploymentUploads.slice(0, 25).map(({ filePath, ...metadata }) => metadata));
 });
 
+app.get('/api/admin/deployment/:uploadId/security-report.xls', requireEntraAuth, (req, res) => {
+  const record = findDeployment(req.params.uploadId);
+  if (!record) return res.status(404).json({ error: 'Deployment upload not found' });
+  const safeName = String(record.applicationName || 'application').replace(/[^a-z0-9-]/gi, '-').toLowerCase();
+  const xml = buildSecurityExcelXml(record);
+  res.set('Cache-Control', 'no-store');
+  res.set('Content-Type', 'application/vnd.ms-excel; charset=utf-8');
+  res.set('Content-Disposition', `attachment; filename="security-findings-${safeName}-${record.uploadId}.xls"`);
+  return res.send(xml);
+});
+
 app.post('/api/admin/deployment/decision/:uploadId', requireEntraAuth, (req, res) => {
   const record = findDeployment(req.params.uploadId);
   if (!record) return res.status(404).json({ error: 'Deployment upload not found' });
@@ -466,8 +543,8 @@ app.post('/api/admin/deployment/upload', requireEntraAuth, (req, res) => {
       createdAt: new Date().toISOString(),
       intakeStatus: 'quarantined',
       pipelineStatus: 'not-started',
-      pipelineStage: sourceAnalysis.security.gate === 'passed' ? 'analysis' : 'security-gate',
-      pipelineMessage: sourceAnalysis.security.gate === 'passed' ? 'Local source analysis and pre-infrastructure security gate passed.' : 'Security findings blocked infrastructure orchestration.',
+      pipelineStage: 'analysis',
+      pipelineMessage: sourceAnalysis.security.gate === 'passed' ? 'Local source analysis completed with no blocking findings.' : 'Local source analysis completed with security findings. Infrastructure planning will continue; provisioning requires review/approval.',
       filePath,
       securityDecision: null,
       sourceTransferMode: 'disabled-by-network-policy',
@@ -486,7 +563,7 @@ app.post('/api/admin/deployment/upload', requireEntraAuth, (req, res) => {
         pipelineStatus: record.pipelineStatus,
         scanSummary: record.scanSummary,
         sourceAnalysis: record.sourceAnalysis,
-        error: sourceAnalysis.security.gate !== 'passed' ? 'Security gate blocked infrastructure planning. Remove Critical/High findings and re-upload.' : `Code analysis needs review before infrastructure planning: ${sourceAnalysis.unresolved.join(' ')}`, 
+        error: `Code analysis needs review before infrastructure planning: ${sourceAnalysis.unresolved.join(' ')}`,  
       });
     }
 

@@ -173,6 +173,28 @@ export default function Deployment({ adminFetch }) {
     }
   };
 
+  const exportSecurityReport = async (record) => {
+    setError('');
+    try {
+      const response = await adminFetch(`/api/admin/deployment/${record.uploadId}/security-report.xls`);
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.error || 'Unable to export security report.');
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = `security-findings-${record.applicationName || 'application'}-${record.uploadId}.xls`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(err?.message || 'Security report export failed.');
+    }
+  };
+
   const submitDecision = async (uploadRecord, decision) => {
     const reason = waiverReasons[uploadRecord.uploadId] || '';
     if (decision === 'continue' && reason.trim().length < 10) {
@@ -209,7 +231,7 @@ export default function Deployment({ adminFetch }) {
     if (index === 0) return 'done';
     if (stage.key === 'analysis') return current === 'analysis' ? 'active' : record.sourceAnalysis ? 'done' : 'pending';
     if (stage.key === 'scan') return record.scanSummary ? 'done' : current === 'scan' ? 'active' : 'pending';
-    if (stage.key === 'gate') return record.securityDecision === 'continue' ? 'done' : record.pipelineStatus === 'waiting-decision' ? 'active' : record.pipelineStatus === 'remediation-required' ? 'blocked' : 'pending';
+    if (stage.key === 'gate') return record.scanSummary ? 'done' : current === 'gate' ? 'active' : 'pending';
     if (stage.key === 'infra') return record.infrastructurePlan ? 'done' : current === 'infra' ? 'active' : record.pipelineStatus === 'failed' ? 'blocked' : 'pending';
     if (stage.key === 'build') return record.deploymentResult?.appName ? 'done' : current === 'build' ? 'active' : 'pending';
     if (stage.key === 'smoke') return record.deploymentResult?.status === 'succeeded' ? 'done' : record.deploymentResult?.status === 'failed' ? 'blocked' : current === 'smoke' ? 'active' : 'pending';
@@ -296,10 +318,20 @@ export default function Deployment({ adminFetch }) {
   <div>Azure services: {enabledServices(item.sourceAnalysis.azureServices).join(', ') || 'No additional service detected'}</div>
   <small>{item.sourceAnalysis.ai?.rationale}</small>
 </div>}
-{item.scanSummary && <div className="ad-deployment-findings"><strong>Security findings:</strong> {Object.entries(item.scanSummary.counts || {}).map(([severity, count]) => `${severity}: ${count}`).join(' · ')}</div>}{(item.pipelineStatus === 'waiting-decision' || item.pipelineStatus === 'remediation-required') && <div className="ad-deployment-decision"><label htmlFor={`waiver-${item.uploadId}`}>Waiver reason</label><textarea id={`waiver-${item.uploadId}`} rows={2} value={waiverReasons[item.uploadId] || ''} onChange={(event) => setWaiverReasons((previous) => ({ ...previous, [item.uploadId]: event.target.value }))} /><div className="ad-deployment-decision-actions"><button type="button" disabled={decisionBusy === item.uploadId} onClick={() => submitDecision(item, 'fix')}>Fix & re-upload</button><button type="button" className="continue" disabled={decisionBusy === item.uploadId || item.pipelineStatus !== 'waiting-decision'} onClick={() => submitDecision(item, 'continue')}>Continue with waiver</button></div></div>}</div><span className={`ad-deployment-status-pill ${item.pipelineStatus || 'pending'}`}>{STATUS_LABELS[item.pipelineStatus] || item.pipelineStatus || 'Pending'}</span></div>)}</div>}
+{item.scanSummary && <div className="ad-deployment-findings">
+  <div><strong>Security findings:</strong> {Object.entries(item.scanSummary.counts || {}).map(([severity, count]) => `${severity}: ${count}`).join(' · ')}</div>
+  <div>Security status: <strong>{item.scanSummary.gate === 'passed' ? 'No Critical/High findings' : 'Findings require remediation review; infrastructure planning continues'}</strong></div>
+  {(item.scanSummary.findings || []).map((finding, findingIndex) => <div className="ad-deployment-finding-detail" key={`${item.uploadId}-finding-${findingIndex}`}>
+    <div><b>{finding.severity}</b> · {finding.scanner} · {finding.title}</div>
+    <small>Affected file: {finding.file || 'Not recorded'}{finding.line ? ` · Line: ${finding.line}` : ''}</small>
+    <small>Risk: {finding.risk || 'Review the finding and affected source.'}</small>
+    <small>Recommended fix: {finding.recommendation || 'Remove the insecure content, rotate exposed credentials, and re-scan.'}</small>
+  </div>)}
+  <button type="button" className="ad-deployment-browse" onClick={() => exportSecurityReport(item)}>Export Security Findings to Excel</button>
+</div>}</div><span className={`ad-deployment-status-pill ${item.pipelineStatus || 'pending'}`}>{STATUS_LABELS[item.pipelineStatus] || item.pipelineStatus || 'Pending'}</span></div>)}</div>}
       </section>
 
-      <div className="ad-deployment-integration-note"><strong>Integration status:</strong> {readiness?.pipelineConfigured ? 'Azure DevOps orchestration is connected. Current restricted-network mode supports governance intake, pipeline triggering, Azure inventory discovery, and infrastructure planning.' : 'Configure AZDO_ORG_URL, AZDO_PROJECT, AZDO_PIPELINE_ID, and AZDO_PAT to enable pipeline orchestration.'} Source analysis and the initial security gate now run locally in the restricted App Service before Azure infrastructure planning. Full dependency/SAST tooling, build and live deployment still require an approved source-transfer path accessible to the hosted build agent.</div>
+      <div className="ad-deployment-integration-note"><strong>Integration status:</strong> {readiness?.pipelineConfigured ? 'Azure DevOps orchestration is connected. Current restricted-network mode supports governance intake, pipeline triggering, Azure inventory discovery, and infrastructure planning.' : 'Configure AZDO_ORG_URL, AZDO_PROJECT, AZDO_PIPELINE_ID, and AZDO_PAT to enable pipeline orchestration.'} Source analysis and security findings now run locally before Azure infrastructure planning. Findings are exported with exact issue/risk/remediation and do not stop planning; provisioning remains approval-controlled. Full dependency/SAST tooling, build and live deployment still require an approved source-transfer path accessible to the hosted build agent.</div>
     </div>
   );
 }

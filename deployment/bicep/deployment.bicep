@@ -49,7 +49,7 @@ resource applicationRg 'Microsoft.Resources/resourceGroups@2024-03-01' = {
   tags: commonTags
 }
 
-module application './modules/application.bicep' = {
+module application './modules/rgappmodule.bicep' = {
   name: 'application-${uniqueString(resourceGroupName, deploymentId)}'
   scope: applicationRg
   params: {
