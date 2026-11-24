@@ -492,13 +492,37 @@ async function triggerAdo(record) {
     ),
   };
 
+  // Azure DevOps rejects optional string template parameters when they are sent as
+  // null/undefined (and some tenants reject empty optional values). Keep all mandatory
+  // values and omit optional values that are empty so the YAML defaults apply.
+  const mandatoryParameterNames = new Set([
+    'uploadId', 'filename', 'targetEnvironment', 'applicationName',
+    'applicationId', 'chargeCode', 'applicationService', 'azureEnvironmentTag',
+    'analysisGate', 'securityGate', 'securityFindingCount',
+    'recommendedOs', 'minimumSku', 'recommendedTestSku',
+    'recommendedProdSku', 'requiredServices', 'appTopology', 'runtimeStack'
+  ]);
+
+  const normalizedTemplateParameters = Object.fromEntries(
+    Object.entries(templateParameters).filter(([name, value]) =>
+      mandatoryParameterNames.has(name) || (typeof value === 'string' && value.length > 0)
+    )
+  );
+
+  // Fail locally with an actionable message instead of receiving a generic HTTP 400.
+  for (const name of mandatoryParameterNames) {
+    if (typeof normalizedTemplateParameters[name] !== 'string' || normalizedTemplateParameters[name].length === 0) {
+      throw new Error(`Deployment analysis did not provide required pipeline parameter '${name}'.`);
+    }
+  }
+
   const response = await fetch(url, {
     method: 'POST',
     headers: {
       Authorization: adoAuthorizationHeader(settings.pat),
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({ templateParameters }),
+    body: JSON.stringify({ templateParameters: normalizedTemplateParameters }),
   });
 
   const data = await response.json().catch(() => ({}));
