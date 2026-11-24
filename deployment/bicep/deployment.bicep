@@ -1,72 +1,253 @@
-targetScope = 'subscription'
+targetScope = 'resourceGroup'
 
-@description('Resource group name, starting at GO-RG-M-DEV-INC-KGS-OAI31.')
-param resourceGroupName string
+@description('Resolved infrastructure requirement. Values are produced by source analysis + Azure discovery + user validation.')
+param requirement object
 
-@description('Globally unique App Service name, for example ue-kgs-bankcomplaintautomation.')
-param appName string
+@description('KGS governance tags applied to newly created resources. Reused resources are never re-tagged.')
+param commonTags object
 
-@description('Azure region.')
-param location string = 'eastus'
-
-@allowed(['DEV', 'TEST', 'PROD'])
-param targetEnvironment string = 'DEV'
-
-@allowed(['DEV', 'TEST', 'PROD'])
-param environmentTag string = 'DEV'
-
-param applicationId string
-param applicationService string
-param chargeCode string
-param deploymentId string
-
-@description('Code-derived OS recommendation. Current implementation supports Linux.')
-param recommendedOs string
-
-@description('Code-derived initial App Service SKU recommendation, for example B1 or P0v3.')
-param recommendedSku string
-
-@description('Existing compatible App Service Plan resource ID. Existing shared resources keep their current tags.')
+@description('Resolved App Service Plan resource ID when reuse is selected.')
 param existingPlanResourceId string = ''
 
-@description('Explicit approval to create a dedicated App Service Plan when reuse is not possible.')
-param allowCreatePlan bool = false
+@description('Resolved existing Azure OpenAI account name when reuse is selected.')
+param existingOpenAIAccountName string = ''
 
-var commonTags = {
-  Application_ID: applicationId
-  Application_Service: applicationService
-  Charge_Code: chargeCode
-  Environment: environmentTag
-  Department: 'KGS'
-  Region: 'East US'
-  Managed_By: 'AdminDeploymentTab'
-  Deployment_ID: deploymentId
-}
+@description('Resolved existing Key Vault resource ID. Key Vault is reuse-only and is never created by this template.')
+param existingKeyVaultResourceId string = ''
 
-resource applicationRg 'Microsoft.Resources/resourceGroups@2024-03-01' = {
-  name: resourceGroupName
+var location = requirement.location
+var appName = requirement.appName
+var topology = requirement.topology
+var os = requirement.operatingSystem
+var targetSku = requirement.appService.targetSku
+var createPlan = requirement.appService.action == 'CREATE'
+var reusePlan = requirement.appService.action == 'REUSE'
+var backendName = topology == 'frontend-backend' ? '${appName}backend' : appName
+var frontendName = topology == 'frontend-backend' ? '${appName}frontend' : ''
+var isLinux = toLower(os) == 'linux'
+var planName = '${appName}-plan'
+var skuTier = startsWith(toUpper(targetSku), 'P') ? 'PremiumV3' : 'Basic'
+
+resource createdPlan 'Microsoft.Web/serverfarms@2023-12-01' = if (createPlan) {
+  name: planName
   location: location
+  kind: isLinux ? 'linux' : 'app'
+  sku: {
+    name: targetSku
+    tier: skuTier
+    capacity: requirement.targetEnvironment == 'PROD' ? 2 : 1
+  }
+  properties: {
+    reserved: isLinux
+    perSiteScaling: false
+  }
   tags: commonTags
 }
 
-module application './modules/rgappmodule.bicep' = {
-  name: 'application-${uniqueString(resourceGroupName, deploymentId)}'
-  scope: applicationRg
-  params: {
-    appName: appName
-    location: location
-    targetEnvironment: targetEnvironment
-    commonTags: commonTags
-    recommendedOs: recommendedOs
-    recommendedSku: recommendedSku
-    existingPlanResourceId: existingPlanResourceId
-    allowCreatePlan: allowCreatePlan
+var resolvedPlanId = reusePlan ? existingPlanResourceId : createdPlan.id
+var backendFx = empty(requirement.runtime.backendStack) ? '' : '${toUpper(requirement.runtime.backendStack)}|${requirement.runtime.backendVersion}'
+var frontendFx = empty(requirement.runtime.frontendStack) ? '' : '${toUpper(requirement.runtime.frontendStack)}|${requirement.runtime.frontendVersion}'
+
+resource backend 'Microsoft.Web/sites@2023-12-01' = {
+  name: backendName
+  location: location
+  kind: isLinux ? 'app,linux' : 'app'
+  identity: { type: 'SystemAssigned' }
+  properties: {
+    serverFarmId: resolvedPlanId
+    httpsOnly: true
+    siteConfig: {
+      linuxFxVersion: isLinux ? backendFx : null
+      alwaysOn: requirement.targetEnvironment == 'PROD'
+      ftpsState: 'Disabled'
+      minTlsVersion: '1.2'
+      http20Enabled: true
+    }
+  }
+  tags: commonTags
+}
+
+resource frontend 'Microsoft.Web/sites@2023-12-01' = if (topology == 'frontend-backend') {
+  name: frontendName
+  location: location
+  kind: isLinux ? 'app,linux' : 'app'
+  identity: { type: 'SystemAssigned' }
+  properties: {
+    serverFarmId: resolvedPlanId
+    httpsOnly: true
+    siteConfig: {
+      linuxFxVersion: isLinux ? frontendFx : null
+      ftpsState: 'Disabled'
+      minTlsVersion: '1.2'
+      http20Enabled: true
+    }
+  }
+  tags: commonTags
+}
+
+// Azure OpenAI is REUSE-or-CREATE. If an approved compatible account/model exists,
+// the pipeline passes REUSE and the existing account/deployment metadata.
+var openAIRequired = requirement.openAI.required
+var createOpenAIAccount = openAIRequired && requirement.openAI.accountAction == 'CREATE'
+var createLlmDeployment = openAIRequired && requirement.openAI.modelAction == 'CREATE'
+var createEmbeddingDeployment = requirement.openAI.embeddingRequired && requirement.openAI.embeddingAction == 'CREATE'
+var openAIAccountName = createOpenAIAccount ? requirement.openAI.newAccountName : existingOpenAIAccountName
+
+resource newOpenAI 'Microsoft.CognitiveServices/accounts@2024-10-01' = if (createOpenAIAccount) {
+  name: requirement.openAI.newAccountName
+  location: location
+  kind: 'OpenAI'
+  sku: { name: 'S0' }
+  properties: {
+    customSubDomainName: requirement.openAI.newAccountName
+    publicNetworkAccess: 'Disabled'
+  }
+  tags: commonTags
+}
+
+resource openAIExisting 'Microsoft.CognitiveServices/accounts@2024-10-01' existing = if (openAIRequired && !createOpenAIAccount) {
+  name: existingOpenAIAccountName
+}
+
+resource openAICreated 'Microsoft.CognitiveServices/accounts@2024-10-01' existing = if (createOpenAIAccount) {
+  name: newOpenAI.name
+}
+
+resource llmOnExisting 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = if (createLlmDeployment && !createOpenAIAccount) {
+  parent: openAIExisting
+  name: requirement.openAI.llm.deploymentName
+  sku: {
+    name: requirement.openAI.llm.sku
+    capacity: requirement.openAI.llm.capacity
+  }
+  properties: {
+    model: {
+      format: 'OpenAI'
+      name: requirement.openAI.llm.model
+      version: requirement.openAI.llm.version
+    }
+    versionUpgradeOption: 'OnceNewDefaultVersionAvailable'
   }
 }
 
-output resourceGroupName string = applicationRg.name
-output resourceGroupTags object = commonTags
-output webAppName string = application.outputs.webAppName
-output webAppUrl string = application.outputs.webAppUrl
-output appServicePlanResourceId string = application.outputs.appServicePlanResourceId
-output principalId string = application.outputs.principalId
+resource llmOnNew 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = if (createLlmDeployment && createOpenAIAccount) {
+  parent: openAICreated
+  name: requirement.openAI.llm.deploymentName
+  sku: {
+    name: requirement.openAI.llm.sku
+    capacity: requirement.openAI.llm.capacity
+  }
+  properties: {
+    model: {
+      format: 'OpenAI'
+      name: requirement.openAI.llm.model
+      version: requirement.openAI.llm.version
+    }
+    versionUpgradeOption: 'OnceNewDefaultVersionAvailable'
+  }
+}
+
+resource embeddingOnExisting 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = if (createEmbeddingDeployment && !createOpenAIAccount) {
+  parent: openAIExisting
+  name: requirement.openAI.embedding.deploymentName
+  sku: {
+    name: requirement.openAI.embedding.sku
+    capacity: requirement.openAI.embedding.capacity
+  }
+  properties: {
+    model: {
+      format: 'OpenAI'
+      name: requirement.openAI.embedding.model
+      version: requirement.openAI.embedding.version
+    }
+  }
+}
+
+resource embeddingOnNew 'Microsoft.CognitiveServices/accounts/deployments@2024-10-01' = if (createEmbeddingDeployment && createOpenAIAccount) {
+  parent: openAICreated
+  name: requirement.openAI.embedding.deploymentName
+  sku: {
+    name: requirement.openAI.embedding.sku
+    capacity: requirement.openAI.embedding.capacity
+  }
+  properties: {
+    model: {
+      format: 'OpenAI'
+      name: requirement.openAI.embedding.model
+      version: requirement.openAI.embedding.version
+    }
+  }
+}
+
+// AI Search is CREATE-only by policy when analysis says it is required.
+var searchRequired = requirement.aiSearch.required
+resource search 'Microsoft.Search/searchServices@2025-05-01' = if (searchRequired) {
+  name: requirement.aiSearch.serviceName
+  location: location
+  sku: { name: requirement.aiSearch.sku }
+  properties: {
+    publicNetworkAccess: 'disabled'
+    disableLocalAuth: true
+    authOptions: {
+      aadOrApiKey: { aadAuthFailureMode: 'http401WithBearerChallenge' }
+    }
+    hostingMode: 'default'
+    replicaCount: requirement.aiSearch.replicaCount
+    partitionCount: requirement.aiSearch.partitionCount
+  }
+  tags: commonTags
+}
+
+// Index/vector configuration is CREATE-only. Fields/vector dimensions come from the approved requirement.
+resource searchIndex 'Microsoft.Search/searchServices/indexes@2025-05-01' = if (searchRequired) {
+  parent: search
+  name: requirement.aiSearch.index.name
+  properties: {
+    fields: requirement.aiSearch.index.fields
+    vectorSearch: requirement.aiSearch.index.vectorSearch
+    semantic: contains(requirement.aiSearch.index, 'semantic') ? requirement.aiSearch.index.semantic : null
+  }
+}
+
+// Key Vault is reuse-only. The ID is validated by the pipeline and can be used to build
+// Key Vault references in non-secret app settings. This template never creates a vault.
+var keyVaultRequired = requirement.keyVault.required
+var keyVaultConfigured = !keyVaultRequired || !empty(existingKeyVaultResourceId)
+
+var backendSettings = union(requirement.appSettings.backend, openAIRequired ? {
+  AZURE_OPENAI_ENDPOINT: requirement.openAI.endpoint
+  AZURE_OPENAI_DEPLOYMENT: requirement.openAI.llm.deploymentName
+  AZURE_OPENAI_MODEL_VERSION: requirement.openAI.llm.version
+} : {}, searchRequired ? {
+  AZURE_SEARCH_ENDPOINT: 'https://${search.name}.search.windows.net'
+  AZURE_SEARCH_INDEX: searchIndex.name
+} : {})
+
+resource backendConfig 'Microsoft.Web/sites/config@2023-12-01' = {
+  parent: backend
+  name: 'appsettings'
+  properties: union(backendSettings, {
+    APPLICATION_ID: string(commonTags.Application_ID)
+    APPLICATION_SERVICE: string(commonTags.Application_Service)
+    CHARGE_CODE: string(commonTags.Charge_Code)
+    ENVIRONMENT: string(commonTags.Environment)
+  })
+}
+
+resource frontendConfig 'Microsoft.Web/sites/config@2023-12-01' = if (topology == 'frontend-backend') {
+  parent: frontend
+  name: 'appsettings'
+  properties: requirement.appSettings.frontend
+}
+
+output backendName string = backend.name
+output backendUrl string = 'https://${backend.properties.defaultHostName}'
+output frontendName string = topology == 'frontend-backend' ? frontend.name : ''
+output frontendUrl string = topology == 'frontend-backend' ? 'https://${frontend.properties.defaultHostName}' : ''
+output appServicePlanId string = resolvedPlanId
+output openAIAccountName string = openAIRequired ? openAIAccountName : ''
+output llmDeploymentName string = openAIRequired ? requirement.openAI.llm.deploymentName : ''
+output llmModelVersion string = openAIRequired ? requirement.openAI.llm.version : ''
+output searchServiceName string = searchRequired ? search.name : ''
+output searchIndexName string = searchRequired ? searchIndex.name : ''
+output keyVaultReady bool = keyVaultConfigured
