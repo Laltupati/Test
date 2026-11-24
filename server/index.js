@@ -263,15 +263,61 @@ function analyzeDeploymentZip(zipPath) {
   for (const finding of findings) counts[finding.severity] = (counts[finding.severity] || 0) + 1;
   const securityGate = counts.CRITICAL > 0 || counts.HIGH > 0 ? 'blocked' : 'passed';
 
-  // Derive application topology from repository structure and hosting patterns.
-  const frontendPackageEntries = lowerEntries.filter((entry) => /(^|\/)(client|frontend|web)\/package\.json$/.test(entry));
-  const backendEntries = lowerEntries.filter((entry) => /(^|\/)(server|backend|api)\/(package\.json|requirements\.txt|pyproject\.toml)$/.test(entry));
-  const frontendDetected = Boolean(frontendPackageEntries.length) || react;
-  const backendDetected = Boolean(backendEntries.length) || fastapi || expressApp;
-  const backendServesFrontend = /express\.static|sendfile|staticfiles|client\/dist|frontend\/dist|serve-static/.test(lower);
+  // Derive application topology from framework evidence, manifests, source layout and hosting patterns.
+  // Directory names are supporting evidence only because uploaded ZIPs often contain an extra root folder.
+  const frontendManifestEntries = lowerEntries.filter((entry) =>
+    entry.endsWith('package.json') &&
+    (/(^|\/)(client|frontend|web|ui|portal)(\/|$)/.test(entry) || react || /vite|next|angular|vue/.test(lower))
+  );
+  const backendManifestEntries = lowerEntries.filter((entry) =>
+    /(^|\/)(server|backend|api|service|services)(\/|$)/.test(entry) &&
+    /(package\.json|requirements\.txt|pyproject\.toml|main\.py|app\.py|manage\.py)$/.test(entry)
+  );
+  const frontendConfigDetected = lowerEntries.some((entry) =>
+    /(^|\/)(vite\.config\.(js|ts|mjs|cjs)|next\.config\.(js|ts|mjs|cjs)|angular\.json|vue\.config\.js)$/.test(entry)
+  );
+  const frontendSourceDetected = lowerEntries.some((entry) =>
+    /(^|\/)(client|frontend|web|ui|portal)\/src\//.test(entry)
+  );
+  const pythonBackendEntryDetected = lowerEntries.some((entry) =>
+    /(^|\/)(main|app|server|api)\.py$/.test(entry)
+  );
+  const nodeBackendEntryDetected = lowerEntries.some((entry) =>
+    /(^|\/)(server|app|index|api)\.(js|ts|mjs|cjs)$/.test(entry)
+  ) && expressApp;
+
+  const frontendDetected = Boolean(frontendManifestEntries.length) || frontendConfigDetected || frontendSourceDetected || react;
+  const backendDetected = Boolean(backendManifestEntries.length) || pythonBackendEntryDetected || nodeBackendEntryDetected || fastapi || expressApp;
+  const backendServesFrontend = /express\.static|serve-static|sendfile|send_file|staticfiles|mount\([^)]*static|client\/dist|frontend\/dist|web\/dist|ui\/dist|index\.html/.test(lower);
+
   let appTopology = null;
-  if (frontendDetected && backendDetected && !backendServesFrontend) appTopology = 'frontend-backend';
-  else if (frontendDetected || backendDetected) appTopology = 'single-webapp';
+  let topologyConfidence = 'low';
+  let topologyReason = '';
+  if (frontendDetected && backendDetected) {
+    if (backendServesFrontend) {
+      appTopology = 'single-webapp';
+      topologyConfidence = 'high';
+      topologyReason = 'Frontend and backend were detected, and the backend contains static/SPA serving evidence.';
+    } else {
+      appTopology = 'frontend-backend';
+      topologyConfidence = 'medium';
+      topologyReason = 'Independent frontend and backend evidence was detected without evidence that the backend serves the compiled frontend.';
+    }
+  } else if (backendDetected) {
+    appTopology = 'single-webapp';
+    topologyConfidence = 'medium';
+    topologyReason = 'Backend application evidence was detected without a separately deployable frontend.';
+  } else if (frontendDetected) {
+    appTopology = 'single-webapp';
+    topologyConfidence = 'medium';
+    topologyReason = 'Frontend application evidence was detected without a separate backend application.';
+  } else if (hasPackageJson || hasRequirements || hasPyproject || hasDockerfile) {
+    appTopology = 'single-webapp';
+    topologyConfidence = 'low';
+    topologyReason = 'A deployable application manifest was detected, but framework-specific topology evidence was limited.';
+  }
+
+  if (appTopology) addEvidence('topology', `${appTopology}: ${topologyReason}`);
 
   // Discover environment-variable names only. Secret values are never copied from source/.env.
   const environmentVariableNames = new Set();
@@ -323,7 +369,7 @@ function analyzeDeploymentZip(zipPath) {
     unresolved,
     evidence,
     runtime: { backend, frontend, nodeVersion, pythonVersion, operatingSystem, osConfidence },
-    topology: { mode: appTopology, frontendDetected, backendDetected, backendServesFrontend },
+    topology: { mode: appTopology, confidence: topologyConfidence, reason: topologyReason, frontendDetected, backendDetected, backendServesFrontend },
     environmentVariables,
     workload,
     ai: {
