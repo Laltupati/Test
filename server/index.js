@@ -421,62 +421,90 @@ function adoAuthorizationHeader(pat) {
   return `Basic ${Buffer.from(`:${pat}`).toString('base64')}`;
 }
 
+function adoString(value) {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+    return String(value);
+  }
+  return '';
+}
+
 async function triggerAdo(record) {
   const settings = adoSettings();
   const url = `${settings.org}/${encodeURIComponent(settings.project)}/_apis/pipelines/${encodeURIComponent(settings.pipelineId)}/runs?api-version=7.1`;
+
+  const sourceAnalysis = record.sourceAnalysis || {};
+  const runtime = sourceAnalysis.runtime || {};
+  const ai = sourceAnalysis.ai || {};
+  const sizing = sourceAnalysis.sizing || {};
+  const security = sourceAnalysis.security || {};
+  const topology = sourceAnalysis.topology || {};
+  const environmentVariables = Array.isArray(sourceAnalysis.environmentVariables)
+    ? sourceAnalysis.environmentVariables
+    : [];
+
+  const requiredServices = Object.entries(sourceAnalysis.azureServices || {})
+    .filter(([, required]) => Boolean(required))
+    .map(([name]) => name)
+    .join(',');
+
+  const runtimeVersion = runtime.pythonVersion ?? runtime.nodeVersion ?? '';
+
+  const templateParameters = {
+    uploadId: adoString(record.uploadId),
+    filename: adoString(record.filename),
+    targetEnvironment: adoString(record.targetEnvironment),
+    applicationName: adoString(record.applicationName),
+    applicationId: adoString(record.applicationId),
+    chargeCode: adoString(record.chargeCode),
+    applicationService: adoString(record.applicationService),
+    azureEnvironmentTag: adoString(record.azureEnvironmentTag),
+
+    analysisGate: adoString(sourceAnalysis.infrastructureGate),
+    securityGate: adoString(security.gate),
+    securityFindingCount: adoString(Array.isArray(security.findings) ? security.findings.length : 0),
+
+    recommendedModel: adoString(ai.recommendedModel),
+    recommendedEmbeddingModel: adoString(ai.recommendedEmbeddingModel),
+    recommendedOs: adoString(runtime.operatingSystem),
+    minimumSku: adoString(sizing.minimumSku),
+    recommendedTestSku: adoString(sizing.recommendedTestSku),
+    recommendedProdSku: adoString(sizing.recommendedProdSku),
+
+    requiredServices: adoString(requiredServices),
+    appTopology: adoString(topology.mode),
+    runtimeStack: adoString(runtime.backend),
+    runtimeVersion: adoString(runtimeVersion),
+
+    environmentVariableNames: adoString(
+      environmentVariables
+        .map((item) => item?.name)
+        .filter(Boolean)
+        .join(',')
+    ),
+
+    secretEnvironmentVariableNames: adoString(
+      environmentVariables
+        .filter((item) => item?.secret)
+        .map((item) => item?.name)
+        .filter(Boolean)
+        .join(',')
+    ),
+  };
+
   const response = await fetch(url, {
     method: 'POST',
     headers: {
       Authorization: adoAuthorizationHeader(settings.pat),
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({
-      templateParameters: {
-        uploadId: record.uploadId,
-        filename: record.filename,
-        targetEnvironment: record.targetEnvironment,
-        applicationName: record.applicationName,
-        applicationId: record.applicationId,
-        chargeCode: record.chargeCode,
-        applicationService: record.applicationService,
-        azureEnvironmentTag: record.azureEnvironmentTag,
-
-        analysisGate: record.sourceAnalysis?.infrastructureGate || '',
-        securityGate: record.sourceAnalysis?.security?.gate || '',
-        securityFindingCount: String(record.sourceAnalysis?.security?.findings?.length || 0),
-
-        recommendedModel: record.sourceAnalysis?.ai?.recommendedModel || '',
-        recommendedEmbeddingModel: record.sourceAnalysis?.ai?.recommendedEmbeddingModel || '',
-        recommendedOs: record.sourceAnalysis?.runtime?.operatingSystem || '',
-        minimumSku: record.sourceAnalysis?.sizing?.minimumSku || '',
-        recommendedTestSku: record.sourceAnalysis?.sizing?.recommendedTestSku || '',
-        recommendedProdSku: record.sourceAnalysis?.sizing?.recommendedProdSku || '',
-
-        requiredServices: Object.entries(record.sourceAnalysis?.azureServices || {})
-          .filter(([, required]) => required)
-          .map(([name]) => name)
-          .join(','),
-
-        appTopology: record.sourceAnalysis?.topology?.mode || '',
-        runtimeStack: record.sourceAnalysis?.runtime?.backend || '',
-        runtimeVersion:
-          record.sourceAnalysis?.runtime?.pythonVersion ||
-          record.sourceAnalysis?.runtime?.nodeVersion ||
-          '',
-
-        environmentVariableNames: (record.sourceAnalysis?.environmentVariables || [])
-          .map((item) => item.name)
-          .join(','),
-
-        secretEnvironmentVariableNames: (record.sourceAnalysis?.environmentVariables || [])
-          .filter((item) => item.secret)
-          .map((item) => item.name)
-          .join(','),
-      },
-    }),
+    body: JSON.stringify({ templateParameters }),
   });
+
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(`ADO trigger failed HTTP ${response.status}: ${data.message || 'unknown error'}`);
+  if (!response.ok) {
+    throw new Error(`ADO trigger failed HTTP ${response.status}: ${data.message || 'unknown error'}`);
+  }
 
   record.pipelineRunId = data.id;
   record.pipelineRunUrl = data._links?.web?.href || data.url || `${settings.org}/${encodeURIComponent(settings.project)}/_build/results?buildId=${data.id}`;
