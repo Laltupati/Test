@@ -404,4 +404,4 @@ adminHealth.startMonitoring(useCases);
 const clientBuildPath = path.join(__dirname, '../client/dist');
 app.use(express.static(clientBuildPath));
 app.use((req, res) => { res.sendFile(path.join(clientBuildPath, 'index.html')); });
-app.listen(port, () => { console.log(`Server listening at http://localhost:${port}`); });
+#app.listen(port, () => { console.log(`Server listening at http://localhost:${port}`); });
