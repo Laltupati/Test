@@ -4,6 +4,7 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const crypto = require('crypto');
+const { execFileSync } = require('child_process');
 const { useCases, systemHealth, monitoringData, executionStats } = require('./data');
 const adminHealth = require('./adminHealth');
 const costMetrics = require('./costMetrics');
@@ -59,6 +60,184 @@ function findDeployment(id) {
     record = deploymentUploads.find((item) => item.uploadId === uploadId);
   }
   return record || null;
+}
+
+
+const ANALYSIS_TEXT_EXTENSIONS = new Set([
+  '.js', '.jsx', '.ts', '.tsx', '.json', '.py', '.toml', '.txt', '.md',
+  '.yml', '.yaml', '.bicep', '.tf', '.env', '.ini', '.cfg', '.properties'
+]);
+
+function listZipEntries(zipPath) {
+  const output = execFileSync('unzip', ['-Z1', zipPath], {
+    encoding: 'utf8',
+    maxBuffer: 10 * 1024 * 1024,
+    timeout: 30000,
+  });
+  return output.split(/\r?\n/).map((item) => item.trim()).filter(Boolean);
+}
+
+function readZipText(zipPath, entry) {
+  try {
+    return execFileSync('unzip', ['-p', zipPath, entry], {
+      encoding: 'utf8',
+      maxBuffer: 1024 * 1024,
+      timeout: 10000,
+    }).slice(0, 750000);
+  } catch {
+    return '';
+  }
+}
+
+function analyzeDeploymentZip(zipPath) {
+  const entries = listZipEntries(zipPath);
+  if (!entries.length) throw new Error('ZIP contains no files');
+  if (entries.length > 5000) throw new Error('ZIP contains too many files for safe analysis');
+  const unsafeEntry = entries.find((entry) => entry.startsWith('/') || entry.includes('../') || entry.includes('..\\'));
+  if (unsafeEntry) throw new Error(`Unsafe ZIP path detected: ${unsafeEntry}`);
+
+  const lowerEntries = entries.map((entry) => entry.toLowerCase());
+  const textFiles = entries.filter((entry) => ANALYSIS_TEXT_EXTENSIONS.has(path.extname(entry).toLowerCase())).slice(0, 500);
+  const textByFile = Object.fromEntries(textFiles.map((entry) => [entry, readZipText(zipPath, entry)]));
+  const corpus = Object.entries(textByFile).map(([name, text]) => `\n--- ${name} ---\n${text}`).join('\n').slice(0, 8 * 1024 * 1024);
+  const lower = corpus.toLowerCase();
+  const evidence = [];
+  const addEvidence = (category, message) => evidence.push({ category, message });
+
+  const hasPackageJson = lowerEntries.some((entry) => entry.endsWith('package.json'));
+  const hasRequirements = lowerEntries.some((entry) => entry.endsWith('requirements.txt'));
+  const hasPyproject = lowerEntries.some((entry) => entry.endsWith('pyproject.toml'));
+  const hasDockerfile = lowerEntries.some((entry) => path.basename(entry).toLowerCase() === 'dockerfile');
+  const hasWindowsProject = lowerEntries.some((entry) => entry.endsWith('.csproj') || entry.endsWith('.sln')) && /net4[0-9]|windowsdesktop|system\.drawing|microsoft\.win32/.test(lower);
+  const react = /["']react["']\s*:|from\s+["']react["']/.test(lower);
+  const fastapi = /fastapi|uvicorn|gunicorn/.test(lower);
+  const expressApp = /["']express["']\s*:|require\(["']express["']\)/.test(lower);
+  if (react) addEvidence('runtime', 'React usage detected in source/dependencies.');
+  if (fastapi) addEvidence('runtime', 'FastAPI/Uvicorn/Gunicorn pattern detected.');
+  if (expressApp) addEvidence('runtime', 'Express usage detected.');
+  if (hasDockerfile) addEvidence('runtime', 'Dockerfile detected.');
+  if (hasWindowsProject) addEvidence('runtime', 'Windows/.NET Framework-specific evidence detected.');
+
+  const nodeVersion = (corpus.match(/["']node["']\s*:\s*["'][^0-9]*([0-9]+(?:\.[0-9]+)?)/i) || [])[1] || null;
+  const pythonVersion = (corpus.match(/python(?:_version)?\s*[=:"' ]+([0-9]+\.[0-9]+)/i) || [])[1] || null;
+  const backend = fastapi ? 'FastAPI' : expressApp ? 'Express' : (hasRequirements || hasPyproject) ? 'Python' : hasPackageJson ? 'Node.js' : null;
+  const frontend = react ? 'React' : null;
+
+  let operatingSystem = null;
+  let osConfidence = 'low';
+  if (hasWindowsProject) { operatingSystem = 'Windows'; osConfidence = 'high'; }
+  else if (hasDockerfile || fastapi || expressApp || hasRequirements || hasPyproject || hasPackageJson) {
+    operatingSystem = 'Linux';
+    osConfidence = hasDockerfile ? 'high' : 'medium';
+    addEvidence('os', 'No Windows-only requirement detected; workload is compatible with Linux App Service based on discovered runtime/dependencies.');
+  }
+
+  const services = {
+    azureOpenAI: /azureopenai|azure[_-]?openai|openai\.azure|azure_openai_endpoint/.test(lower),
+    aiSearch: /azure\.search\.documents|searchclient|azure_search_endpoint|microsoft\.search\/searchservices/.test(lower),
+    keyVault: /secretclient|azure\.keyvault|key_vault_uri|keyvault/.test(lower),
+    blobStorage: /blobserviceclient|azure\.storage\.blob|storage_blob|blob_container/.test(lower),
+    cosmosDb: /cosmosclient|azure\.cosmos|cosmos_endpoint/.test(lower),
+    serviceBus: /servicebusclient|azure\.servicebus/.test(lower),
+    sqlDatabase: /mssql|azure sql|sql_database|sqlserver|pyodbc/.test(lower),
+    redis: /redis|azure cache/.test(lower),
+    applicationInsights: /applicationinsights|application_insights|opentelemetry|azure\.monitor/.test(lower),
+    containerRegistry: hasDockerfile,
+  };
+  for (const [name, required] of Object.entries(services)) if (required) addEvidence('azure-service', `${name} dependency/configuration detected.`);
+
+  const ragDetected = services.aiSearch || /embedding|vector search|retrieval augmented|\brag\b/.test(lower);
+  const complexReasoning = /reasoning|multi-step|workflow decision|policy analysis|root cause|complex analysis/.test(lower);
+  const structuredWorkload = /json schema|structured output|classification|extract|summari[sz]|complaint|document analysis/.test(lower);
+  let recommendedModel = null;
+  let modelConfidence = 'not-applicable';
+  if (services.azureOpenAI) {
+    recommendedModel = complexReasoning || structuredWorkload ? 'gpt-4.1' : 'gpt-4.1-mini';
+    modelConfidence = complexReasoning || structuredWorkload ? 'medium' : 'low';
+  }
+  const embeddingModel = ragDetected ? 'text-embedding-3-large' : null;
+
+  const workload = {
+    documentProcessing: /pdf|document|ocr|pypdf|pdfplumber|docx/.test(lower),
+    dataProcessing: /pandas|numpy|dataframe/.test(lower),
+    imageProcessing: /opencv|pillow|image processing/.test(lower),
+    backgroundWorkers: /celery|rq\b|backgroundtasks|worker queue/.test(lower),
+    localModelInference: /transformers|torch|tensorflow|onnxruntime|llama/.test(lower),
+    containerRequired: hasDockerfile,
+  };
+
+  let minimumSku = null;
+  let recommendedTestSku = null;
+  let recommendedProdSku = null;
+  let sizingConfidence = 'low';
+  if (operatingSystem && backend) {
+    const heavy = workload.localModelInference || workload.documentProcessing || workload.dataProcessing || workload.imageProcessing;
+    minimumSku = heavy ? 'P0v3' : 'B1';
+    recommendedTestSku = heavy ? 'P0v3' : 'B1';
+    recommendedProdSku = heavy ? 'P1v3' : 'P0v3';
+    sizingConfidence = heavy ? 'medium' : 'low';
+  }
+
+  const findings = [];
+  const addFinding = (severity, scanner, title, file = '') => findings.push({ severity, scanner, title, file });
+  for (const entry of entries) {
+    const base = path.basename(entry).toLowerCase();
+    if (/^\.env($|\.)/.test(base) && base !== '.env.example') addFinding('HIGH', 'file-policy', 'Environment file included in package', entry);
+    if (/\.(pem|pfx|p12|key)$/i.test(base) || ['id_rsa', 'id_ed25519'].includes(base)) addFinding('CRITICAL', 'file-policy', 'Private key/certificate included', entry);
+  }
+  const secretPatterns = [
+    ['CRITICAL', 'secret-scan', 'Possible API key', /(?:api[_-]?key|openai[_-]?key)\s*[=:]\s*["'][A-Za-z0-9_\-]{20,}["']/ig],
+    ['CRITICAL', 'secret-scan', 'Possible connection string', /(?:connectionstring|connection_string)\s*[=:]\s*["'][^"']{20,}["']/ig],
+    ['HIGH', 'secret-scan', 'Possible bearer token or PAT', /(?:bearer|pat|token)\s+[A-Za-z0-9_\-.]{24,}/ig],
+  ];
+  for (const [severity, scanner, title, regex] of secretPatterns) {
+    for (const [file, text] of Object.entries(textByFile)) { regex.lastIndex = 0; if (regex.test(text)) addFinding(severity, scanner, title, file); }
+  }
+  const counts = { CRITICAL: 0, HIGH: 0, MEDIUM: 0, LOW: 0 };
+  for (const finding of findings) counts[finding.severity] = (counts[finding.severity] || 0) + 1;
+  const securityGate = counts.CRITICAL > 0 || counts.HIGH > 0 ? 'blocked' : 'passed';
+
+  const unresolved = [];
+  if (!backend) unresolved.push('Backend/runtime could not be identified confidently.');
+  if (!operatingSystem) unresolved.push('Operating system could not be derived from source evidence.');
+  if (!minimumSku) unresolved.push('App Service sizing could not be derived because runtime/OS analysis is incomplete.');
+  if (services.azureOpenAI && !recommendedModel) unresolved.push('AI usage exists but no model recommendation could be derived.');
+  const analysisStatus = unresolved.length ? 'needs-review' : 'complete';
+  const infrastructureGate = securityGate === 'passed' && analysisStatus === 'complete' ? 'passed' : 'blocked';
+
+  return {
+    analyzedAt: new Date().toISOString(),
+    fileCount: entries.length,
+    status: analysisStatus,
+    unresolved,
+    evidence,
+    runtime: { backend, frontend, nodeVersion, pythonVersion, operatingSystem, osConfidence },
+    workload,
+    ai: {
+      required: services.azureOpenAI,
+      recommendedModel,
+      modelConfidence,
+      embeddingRequired: Boolean(embeddingModel),
+      recommendedEmbeddingModel: embeddingModel,
+      rationale: services.azureOpenAI
+        ? `Model recommendation is derived from detected workload patterns and must be validated against the approved Azure model catalog, region, quota, capacity, network and data policy before reuse/create.`
+        : 'No Azure OpenAI requirement was detected from code/configuration evidence.',
+    },
+    azureServices: services,
+    sizing: {
+      minimumSku,
+      recommendedTestSku,
+      recommendedProdSku,
+      testInstances: minimumSku ? 1 : null,
+      productionInstances: recommendedProdSku ? 2 : null,
+      autoscaleRecommendedForProduction: Boolean(recommendedProdSku),
+      confidence: sizingConfidence,
+      requiresLoadValidation: true,
+      rationale: 'Code-derived baseline only. Production sizing must be validated with concurrency, request rate, document size, CPU, memory, latency and SLA/load-test evidence.',
+    },
+    security: { gate: securityGate, counts, findings: findings.slice(0, 100) },
+    infrastructureGate,
+  };
 }
 
 function adoSettings() {
@@ -258,6 +437,13 @@ app.post('/api/admin/deployment/upload', requireEntraAuth, (req, res) => {
     const isZip = header.length >= 4 && header[0] === 0x50 && header[1] === 0x4b && [3, 5, 7].includes(header[2]) && [4, 6, 8].includes(header[3]);
     if (!isZip || !bytes) return fail(400, 'Invalid ZIP file');
 
+    let sourceAnalysis;
+    try {
+      sourceAnalysis = analyzeDeploymentZip(filePath);
+    } catch (analysisError) {
+      return fail(400, `Source analysis failed: ${analysisError.message}`);
+    }
+
     const record = {
       uploadId,
       filename,
@@ -268,12 +454,20 @@ app.post('/api/admin/deployment/upload', requireEntraAuth, (req, res) => {
       applicationService,
       azureEnvironmentTag,
       proposedWebAppName: `ue-kgs-${applicationName}`,
+      sourceAnalysis,
+      scanSummary: sourceAnalysis.security,
+      infrastructureRequirements: {
+        runtime: sourceAnalysis.runtime,
+        ai: sourceAnalysis.ai,
+        azureServices: sourceAnalysis.azureServices,
+        sizing: sourceAnalysis.sizing,
+      },
       sizeBytes: bytes,
       createdAt: new Date().toISOString(),
       intakeStatus: 'quarantined',
       pipelineStatus: 'not-started',
-      pipelineStage: 'source-validation',
-      pipelineMessage: 'ZIP validated and retained in quarantine. Source transfer is disabled by network policy.',
+      pipelineStage: sourceAnalysis.security.gate === 'passed' ? 'analysis' : 'security-gate',
+      pipelineMessage: sourceAnalysis.security.gate === 'passed' ? 'Local source analysis and pre-infrastructure security gate passed.' : 'Security findings blocked infrastructure orchestration.',
       filePath,
       securityDecision: null,
       sourceTransferMode: 'disabled-by-network-policy',
@@ -281,6 +475,20 @@ app.post('/api/admin/deployment/upload', requireEntraAuth, (req, res) => {
     };
     deploymentUploads.unshift(record);
     persistDeployments();
+
+    if (sourceAnalysis.infrastructureGate !== 'passed') {
+      record.pipelineStatus = 'remediation-required';
+      record.securityDecision = 'fix';
+      persistDeployments();
+      return res.status(422).json({
+        uploadId,
+        filename,
+        pipelineStatus: record.pipelineStatus,
+        scanSummary: record.scanSummary,
+        sourceAnalysis: record.sourceAnalysis,
+        error: sourceAnalysis.security.gate !== 'passed' ? 'Security gate blocked infrastructure planning. Remove Critical/High findings and re-upload.' : `Code analysis needs review before infrastructure planning: ${sourceAnalysis.unresolved.join(' ')}`, 
+      });
+    }
 
     if (!adoReady()) {
       record.pipelineStatus = 'configuration-required';
