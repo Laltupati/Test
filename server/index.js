@@ -97,6 +97,11 @@ async function triggerAdo(record) {
         uploadId: record.uploadId,
         filename: record.filename,
         targetEnvironment: record.targetEnvironment,
+        applicationName: record.applicationName,
+        applicationId: record.applicationId,
+        chargeCode: record.chargeCode,
+        applicationService: record.applicationService,
+        azureEnvironmentTag: record.azureEnvironmentTag,
       },
     }),
   });
@@ -199,7 +204,28 @@ app.post('/api/admin/deployment/upload', requireEntraAuth, (req, res) => {
   const declared = Number(req.headers['content-length'] || 0);
   const filename = String(req.headers['x-upload-filename'] || 'application.zip').replace(/[\/\r\n\0]/g, '_').slice(0, 180);
   const targetEnvironment = String(req.headers['x-target-environment'] || 'DEV').toUpperCase();
+  const fallbackApplicationName = path.basename(filename, path.extname(filename));
+  const applicationName = String(req.headers['x-application-name'] || fallbackApplicationName)
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 40);
+  const applicationId = String(req.headers['x-application-id'] || process.env.DEPLOY_DEFAULT_APPLICATION_ID || '').trim().slice(0, 64);
+  const chargeCode = String(req.headers['x-charge-code'] || process.env.DEPLOY_DEFAULT_CHARGE_CODE || '').trim().slice(0, 64);
+  const applicationService = String(req.headers['x-application-service'] || process.env.DEPLOY_DEFAULT_APPLICATION_SERVICE || '').trim().slice(0, 128);
+  const azureEnvironmentTag = String(
+    req.headers['x-azure-environment-tag'] ||
+    process.env.DEPLOY_DEFAULT_ENVIRONMENT_TAG ||
+    (targetEnvironment === 'PROD' ? 'PROD' : 'DEV')
+  ).trim().toUpperCase().slice(0, 16);
   if (!['DEV', 'TEST', 'PROD'].includes(targetEnvironment)) return res.status(400).json({ error: 'Invalid environment' });
+  if (!applicationName) return res.status(400).json({ error: 'Application name is required' });
+  if (!applicationId) return res.status(400).json({ error: 'Application ID is required' });
+  if (!chargeCode) return res.status(400).json({ error: 'Charge Code is required' });
+  if (!applicationService) return res.status(400).json({ error: 'Application Service is required' });
+  if (!['DEV', 'TEST', 'PROD'].includes(azureEnvironmentTag)) return res.status(400).json({ error: 'Invalid Azure environment tag' });
   if (!filename.toLowerCase().endsWith('.zip')) return res.status(400).json({ error: 'ZIP only' });
   if (declared && declared > DEPLOY_UPLOAD_LIMIT_BYTES) return res.status(413).json({ error: 'Upload size limit exceeded' });
 
@@ -236,6 +262,12 @@ app.post('/api/admin/deployment/upload', requireEntraAuth, (req, res) => {
       uploadId,
       filename,
       targetEnvironment,
+      applicationName,
+      applicationId,
+      chargeCode,
+      applicationService,
+      azureEnvironmentTag,
+      proposedWebAppName: `ue-kgs-${applicationName}`,
       sizeBytes: bytes,
       createdAt: new Date().toISOString(),
       intakeStatus: 'quarantined',
@@ -254,7 +286,7 @@ app.post('/api/admin/deployment/upload', requireEntraAuth, (req, res) => {
       record.pipelineStatus = 'configuration-required';
       record.pipelineMessage = 'Azure DevOps settings are missing. Upload retained; pipeline not triggered.';
       persistDeployments();
-      return res.status(201).json({ uploadId, filename, targetEnvironment, sizeBytes: bytes, intakeStatus: record.intakeStatus, pipelineStatus: record.pipelineStatus, message: record.pipelineMessage });
+      return res.status(201).json({ uploadId, filename, targetEnvironment, applicationName, applicationId, chargeCode, applicationService, azureEnvironmentTag, proposedWebAppName: record.proposedWebAppName, sizeBytes: bytes, intakeStatus: record.intakeStatus, pipelineStatus: record.pipelineStatus, message: record.pipelineMessage });
     }
 
     try {
@@ -263,6 +295,12 @@ app.post('/api/admin/deployment/upload', requireEntraAuth, (req, res) => {
         uploadId,
         filename,
         targetEnvironment,
+        applicationName,
+        applicationId,
+        chargeCode,
+        applicationService,
+        azureEnvironmentTag,
+        proposedWebAppName: record.proposedWebAppName,
         sizeBytes: bytes,
         intakeStatus: record.intakeStatus,
         pipelineStatus: record.pipelineStatus,
