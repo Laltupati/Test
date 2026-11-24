@@ -263,10 +263,55 @@ function analyzeDeploymentZip(zipPath) {
   for (const finding of findings) counts[finding.severity] = (counts[finding.severity] || 0) + 1;
   const securityGate = counts.CRITICAL > 0 || counts.HIGH > 0 ? 'blocked' : 'passed';
 
+  // Derive application topology from repository structure and hosting patterns.
+  const frontendPackageEntries = lowerEntries.filter((entry) => /(^|\/)(client|frontend|web)\/package\.json$/.test(entry));
+  const backendEntries = lowerEntries.filter((entry) => /(^|\/)(server|backend|api)\/(package\.json|requirements\.txt|pyproject\.toml)$/.test(entry));
+  const frontendDetected = Boolean(frontendPackageEntries.length) || react;
+  const backendDetected = Boolean(backendEntries.length) || fastapi || expressApp;
+  const backendServesFrontend = /express\.static|sendfile|staticfiles|client\/dist|frontend\/dist|serve-static/.test(lower);
+  let appTopology = null;
+  if (frontendDetected && backendDetected && !backendServesFrontend) appTopology = 'frontend-backend';
+  else if (frontendDetected || backendDetected) appTopology = 'single-webapp';
+
+  // Discover environment-variable names only. Secret values are never copied from source/.env.
+  const environmentVariableNames = new Set();
+  const envPatterns = [
+    /process\.env\.([A-Z][A-Z0-9_]{2,})/g,
+    /import\.meta\.env\.([A-Z][A-Z0-9_]{2,})/g,
+    /os\.getenv\(\s*["']([A-Z][A-Z0-9_]{2,})["']/g,
+    /os\.environ\.get\(\s*["']([A-Z][A-Z0-9_]{2,})["']/g,
+    /os\.environ\[\s*["']([A-Z][A-Z0-9_]{2,})["']\s*\]/g,
+  ];
+  for (const text of Object.values(textByFile)) {
+    for (const pattern of envPatterns) {
+      pattern.lastIndex = 0;
+      let match;
+      while ((match = pattern.exec(text)) !== null) environmentVariableNames.add(match[1]);
+    }
+  }
+  for (const [file, text] of Object.entries(textByFile)) {
+    const base = path.basename(file).toLowerCase();
+    if (base === '.env' || base.startsWith('.env.')) {
+      for (const line of text.split(/\r?\n/)) {
+        const match = line.match(/^\s*([A-Z][A-Z0-9_]{2,})\s*=/);
+        if (match) environmentVariableNames.add(match[1]);
+      }
+    }
+  }
+  const secretNamePattern = /(KEY|SECRET|PASSWORD|TOKEN|PAT|CONNECTION_STRING|PRIVATE_KEY|CLIENT_SECRET)/i;
+  const environmentVariables = [...environmentVariableNames].sort().map((name) => ({
+    name,
+    secret: secretNamePattern.test(name),
+    provisioning: secretNamePattern.test(name)
+      ? 'existing-key-vault-or-managed-identity'
+      : 'app-setting-from-infrastructure-output-or-approved-config',
+  }));
+
   const unresolved = [];
   if (!backend) unresolved.push('Backend/runtime could not be identified confidently.');
   if (!operatingSystem) unresolved.push('Operating system could not be derived from source evidence.');
   if (!minimumSku) unresolved.push('App Service sizing could not be derived because runtime/OS analysis is incomplete.');
+  if (!appTopology) unresolved.push('Application topology could not be determined confidently.');
   if (services.azureOpenAI && !recommendedModel) unresolved.push('AI usage exists but no model recommendation could be derived.');
   const analysisStatus = unresolved.length ? 'needs-review' : 'complete';
   const infrastructureGate = analysisStatus === 'complete' ? 'passed' : 'blocked';
@@ -278,6 +323,8 @@ function analyzeDeploymentZip(zipPath) {
     unresolved,
     evidence,
     runtime: { backend, frontend, nodeVersion, pythonVersion, operatingSystem, osConfidence },
+    topology: { mode: appTopology, frontendDetected, backendDetected, backendServesFrontend },
+    environmentVariables,
     workload,
     ai: {
       required: services.azureOpenAI,
@@ -347,6 +394,38 @@ async function triggerAdo(record) {
         chargeCode: record.chargeCode,
         applicationService: record.applicationService,
         azureEnvironmentTag: record.azureEnvironmentTag,
+
+        analysisGate: record.sourceAnalysis?.infrastructureGate || '',
+        securityGate: record.sourceAnalysis?.security?.gate || '',
+        securityFindingCount: String(record.sourceAnalysis?.security?.findings?.length || 0),
+
+        recommendedModel: record.sourceAnalysis?.ai?.recommendedModel || '',
+        recommendedEmbeddingModel: record.sourceAnalysis?.ai?.recommendedEmbeddingModel || '',
+        recommendedOs: record.sourceAnalysis?.runtime?.operatingSystem || '',
+        minimumSku: record.sourceAnalysis?.sizing?.minimumSku || '',
+        recommendedTestSku: record.sourceAnalysis?.sizing?.recommendedTestSku || '',
+        recommendedProdSku: record.sourceAnalysis?.sizing?.recommendedProdSku || '',
+
+        requiredServices: Object.entries(record.sourceAnalysis?.azureServices || {})
+          .filter(([, required]) => required)
+          .map(([name]) => name)
+          .join(','),
+
+        appTopology: record.sourceAnalysis?.topology?.mode || '',
+        runtimeStack: record.sourceAnalysis?.runtime?.backend || '',
+        runtimeVersion:
+          record.sourceAnalysis?.runtime?.pythonVersion ||
+          record.sourceAnalysis?.runtime?.nodeVersion ||
+          '',
+
+        environmentVariableNames: (record.sourceAnalysis?.environmentVariables || [])
+          .map((item) => item.name)
+          .join(','),
+
+        secretEnvironmentVariableNames: (record.sourceAnalysis?.environmentVariables || [])
+          .filter((item) => item.secret)
+          .map((item) => item.name)
+          .join(','),
       },
     }),
   });
@@ -538,6 +617,8 @@ app.post('/api/admin/deployment/upload', requireEntraAuth, (req, res) => {
         ai: sourceAnalysis.ai,
         azureServices: sourceAnalysis.azureServices,
         sizing: sourceAnalysis.sizing,
+        topology: sourceAnalysis.topology,
+        environmentVariables: sourceAnalysis.environmentVariables,
       },
       sizeBytes: bytes,
       createdAt: new Date().toISOString(),
