@@ -452,8 +452,30 @@ function analyzeDeploymentZip(zipPath) {
   if (!operatingSystem) unresolved.push('Operating system could not be derived from source evidence.');
   if (!minimumSku) unresolved.push('App Service sizing could not be derived because runtime/OS analysis is incomplete.');
   if (!appTopology) unresolved.push('Application topology could not be determined confidently.');
-  if (!startupCommand) unresolved.push('Startup command could not be determined confidently.');
   if (services.azureOpenAI && !recommendedModel) unresolved.push('AI usage exists but no model recommendation could be derived.');
+
+  const planningIssues = [];
+  if (!startupCommand) {
+    planningIssues.push({
+      field: 'startupCommand',
+      status: 'needs-review',
+      message: 'Startup command could not be determined confidently.',
+      recommendation: 'Review the application entry point and provide the Web App startup command before What-if / infrastructure deployment.',
+    });
+  }
+  for (const variable of environmentVariables) {
+    if (variable.status === 'key-vault-mapping-required' || variable.status === 'manual-value-required') {
+      planningIssues.push({
+        field: `environmentVariable:${variable.name}`,
+        status: 'needs-review',
+        message: `${variable.name} is required but is not fully resolved.`,
+        recommendation: variable.secret
+          ? 'Map this secret to the approved existing Azure Key Vault or Managed Identity before What-if.'
+          : 'Provide an approved configuration value before What-if.',
+      });
+    }
+  }
+
   const analysisStatus = unresolved.length ? 'needs-review' : 'complete';
   const infrastructureGate = analysisStatus === 'complete' ? 'passed' : 'blocked';
 
@@ -465,7 +487,7 @@ function analyzeDeploymentZip(zipPath) {
     evidence,
     runtime: { backend, frontend, nodeVersion, pythonVersion, operatingSystem, osConfidence },
     topology: { mode: appTopology, confidence: topologyConfidence, reason: topologyReason, frontendDetected, backendDetected, backendServesFrontend },
-    startup: { command: startupCommand, confidence: startupConfidence, evidence: startupEvidence },
+    startup: { command: startupCommand || '', confidence: startupCommand ? startupConfidence : 'needs-review', evidence: startupEvidence || 'No explicit startup configuration was detected.', status: startupCommand ? 'resolved' : 'needs-review' },
     environmentVariables,
     workload,
     ai: {
@@ -492,6 +514,8 @@ function analyzeDeploymentZip(zipPath) {
     },
     security: { gate: securityGate, counts, findings: findings.slice(0, 100) },
     infrastructureGate,
+    planningIssues,
+    deploymentReady: infrastructureGate === 'passed' && planningIssues.length === 0,
   };
 }
 
@@ -598,7 +622,7 @@ async function triggerAdo(record) {
     'applicationId', 'chargeCode', 'applicationService', 'azureEnvironmentTag',
     'analysisGate', 'securityGate', 'securityFindingCount',
     'recommendedOs', 'minimumSku', 'recommendedTestSku',
-    'recommendedProdSku', 'requiredServices', 'appTopology', 'runtimeStack', 'startupCommand'
+    'recommendedProdSku', 'requiredServices', 'appTopology', 'runtimeStack'
   ]);
 
   const normalizedTemplateParameters = Object.fromEntries(
@@ -756,11 +780,16 @@ app.post('/api/admin/deployment/upload', requireEntraAuth, (req, res) => {
   const applicationId = String(req.headers['x-application-id'] || process.env.DEPLOY_DEFAULT_APPLICATION_ID || '').trim().slice(0, 64);
   const chargeCode = String(req.headers['x-charge-code'] || process.env.DEPLOY_DEFAULT_CHARGE_CODE || '').trim().slice(0, 64);
   const applicationService = String(req.headers['x-application-service'] || process.env.DEPLOY_DEFAULT_APPLICATION_SERVICE || '').trim().slice(0, 128);
-  const azureEnvironmentTag = String(
-    req.headers['x-azure-environment-tag'] ||
-    process.env.DEPLOY_DEFAULT_ENVIRONMENT_TAG ||
-    (targetEnvironment === 'PROD' ? 'PROD' : 'DEV')
-  ).trim().toUpperCase().slice(0, 16);
+  // KGS governance convention for the current DEV subscription: DEV and TEST targets use Environment=DEV.
+  // PROD uses Environment=PROD. An explicit frontend TEST tag is normalized back to DEV here.
+  const requestedEnvironmentTag = String(
+    req.headers['x-azure-environment-tag'] || process.env.DEPLOY_DEFAULT_ENVIRONMENT_TAG || ''
+  ).trim().toUpperCase();
+  const azureEnvironmentTag = targetEnvironment === 'PROD'
+    ? 'PROD'
+    : requestedEnvironmentTag === 'DEV'
+      ? 'DEV'
+      : 'DEV';
   if (!['DEV', 'TEST', 'PROD'].includes(targetEnvironment)) return res.status(400).json({ error: 'Invalid environment' });
   if (!applicationName) return res.status(400).json({ error: 'Application name is required' });
   if (!applicationId) return res.status(400).json({ error: 'Application ID is required' });
@@ -824,7 +853,11 @@ app.post('/api/admin/deployment/upload', requireEntraAuth, (req, res) => {
         azureServices: sourceAnalysis.azureServices,
         sizing: sourceAnalysis.sizing,
         topology: sourceAnalysis.topology,
+        startup: sourceAnalysis.startup,
         environmentVariables: sourceAnalysis.environmentVariables,
+        planningIssues: sourceAnalysis.planningIssues,
+        deploymentReady: sourceAnalysis.deploymentReady,
+        deploymentPolicySku: 'P1v3',
       },
       sizeBytes: bytes,
       createdAt: new Date().toISOString(),
@@ -878,7 +911,7 @@ app.post('/api/admin/deployment/upload', requireEntraAuth, (req, res) => {
         pipelineStatus: record.pipelineStatus,
         pipelineRunId: record.pipelineRunId,
         pipelineRunUrl: record.pipelineRunUrl,
-        message: 'Infrastructure Plan generated and Azure DevOps validation started. Review the consolidated plan and What-if before approval and resource creation.',
+        message: sourceAnalysis.deploymentReady ? 'Infrastructure Plan generated and Azure DevOps validation started. Review the consolidated plan and What-if before approval and resource creation.' : 'Infrastructure Plan generated with review items. Export and review the plan; What-if and resource creation must wait until required startup/configuration values are resolved.',
       });
     } catch (error) {
       record.pipelineStatus = 'trigger-failed';
