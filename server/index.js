@@ -155,6 +155,30 @@ ${detailRows}
 </Table></Worksheet></Workbook>`;
 }
 
+function buildInfrastructureExcelXml(record) {
+  const analysis = record.sourceAnalysis || {};
+  const runtime = analysis.runtime || {};
+  const sizing = analysis.sizing || {};
+  const topology = analysis.topology || {};
+  const startup = analysis.startup || {};
+  const services = analysis.azureServices || {};
+  const envVars = Array.isArray(analysis.environmentVariables) ? analysis.environmentVariables : [];
+  const row = (cells) => `<Row>${cells.map((value) => `<Cell><Data ss:Type="String">${xmlEscape(value)}</Data></Cell>`).join('')}</Row>`;
+  const resourceRows = [
+    ['Resource Group','Yes','CREATE',record.infrastructurePlan?.resourceGroupName || 'GO-RG-M-DEV-INC-KGS-OAI31+','Automated after approval'],
+    ['App Service Plan','Yes','REUSE compatible P1v3 else CREATE','P1v3','Automated after approval'],
+    ['Web App(s)','Yes','CREATE',topology.mode === 'frontend-backend' ? `${record.proposedWebAppName}frontend; ${record.proposedWebAppName}backend` : record.proposedWebAppName,'Automated after approval'],
+    ['Startup command','Yes','CONFIGURE',startup.command || 'Needs review','Automated after approval'],
+    ['Azure OpenAI / LLM',services.azureOpenAI ? 'Yes' : 'No',services.azureOpenAI ? 'REUSE exact compatible model/version else CREATE' : 'SKIP',analysis.ai?.recommendedModel || '','Required before application deploy'],
+    ['Embedding deployment',analysis.ai?.embeddingRequired ? 'Yes' : 'No',analysis.ai?.embeddingRequired ? 'REUSE exact compatible deployment else CREATE' : 'SKIP',analysis.ai?.recommendedEmbeddingModel || '','Required before application deploy'],
+    ['Azure AI Search',services.aiSearch ? 'Yes' : 'No',services.aiSearch ? 'CREATE NEW' : 'SKIP',services.aiSearch ? 'New service + index + vector configuration' : '','Required before application deploy'],
+    ['Key Vault',services.keyVault || envVars.some((v) => v.secret) ? 'Yes' : 'No','REUSE EXISTING ONLY','No new Key Vault','Must resolve required secrets'],
+    ['Application Insights','No','SKIP','Future phase','Not provisioned'],
+  ];
+  const envRows = envVars.length ? envVars.map((item) => [item.name, item.secret ? 'Secret' : 'Configuration', item.provisioning, item.secret ? 'Value not exported' : 'Resolve from infra output or approved configuration']) : [['None detected','','','']];
+  return `<?xml version="1.0"?><?mso-application progid="Excel.Sheet"?><Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"><Styles><Style ss:ID="Header"><Font ss:Bold="1" ss:Color="#FFFFFF"/><Interior ss:Color="#0B3B8F" ss:Pattern="Solid"/></Style></Styles><Worksheet ss:Name="Summary"><Table>${row(['Infrastructure Requirements',''])}${row(['Application',record.applicationName])}${row(['Application ID',record.applicationId])}${row(['Target Environment',record.targetEnvironment])}${row(['Topology',topology.mode || 'Unknown'])}${row(['Operating System',runtime.operatingSystem || 'Unknown'])}${row(['Backend Runtime',runtime.backend || 'Unknown'])}${row(['Code-derived minimum SKU',sizing.minimumSku || 'Unknown'])}${row(['Deployment policy SKU','P1v3'])}${row(['Startup Command',startup.command || 'Needs review'])}${row(['Startup Confidence',startup.confidence || 'low'])}</Table></Worksheet><Worksheet ss:Name="Azure Resources"><Table><Row ss:StyleID="Header">${['Resource','Required','Action','Configuration','Gate'].map((v)=>`<Cell><Data ss:Type="String">${v}</Data></Cell>`).join('')}</Row>${resourceRows.map(row).join('')}</Table></Worksheet><Worksheet ss:Name="Environment Variables"><Table><Row ss:StyleID="Header">${['Name','Classification','Provisioning','Value handling'].map((v)=>`<Cell><Data ss:Type="String">${v}</Data></Cell>`).join('')}</Row>${envRows.map(row).join('')}</Table></Worksheet></Workbook>`;
+}
+
 function analyzeDeploymentZip(zipPath) {
   const entries = listZipEntries(zipPath);
   if (!entries.length) throw new Error('ZIP contains no files');
@@ -353,6 +377,51 @@ function analyzeDeploymentZip(zipPath) {
       : 'app-setting-from-infrastructure-output-or-approved-config',
   }));
 
+  // Derive startup command from explicit project configuration first, then framework entry points.
+  let startupCommand = '';
+  let startupConfidence = 'low';
+  let startupEvidence = '';
+  const packageJsonEntry = Object.entries(textByFile).find(([name]) => name.toLowerCase().endsWith('package.json'));
+  if (packageJsonEntry) {
+    try {
+      const packageJson = JSON.parse(packageJsonEntry[1]);
+      if (packageJson?.scripts?.start) {
+        startupCommand = 'npm start';
+        startupConfidence = 'high';
+        startupEvidence = `${packageJsonEntry[0]} defines scripts.start=${packageJson.scripts.start}`;
+      }
+    } catch {}
+  }
+  const procfileEntry = Object.entries(textByFile).find(([name]) => path.basename(name).toLowerCase() === 'procfile');
+  if (!startupCommand && procfileEntry) {
+    const webLine = procfileEntry[1].split(/\r?\n/).find((line) => /^web\s*:/.test(line.trim()));
+    if (webLine) {
+      startupCommand = webLine.replace(/^web\s*:\s*/, '').trim();
+      startupConfidence = 'high';
+      startupEvidence = `${procfileEntry[0]} web process`;
+    }
+  }
+  if (!startupCommand && fastapi) {
+    const pythonEntry = entries.find((entry) => /(^|\/)(main|app|server|api)\.py$/i.test(entry));
+    const moduleName = pythonEntry ? pythonEntry.replace(/\.py$/i, '').replace(/\\/g, '/').split('/').slice(-2).join('.').replace(/^[^.]+\./, '') : 'main';
+    startupCommand = `gunicorn -w 2 -k uvicorn.workers.UvicornWorker ${moduleName}:app`;
+    startupConfidence = pythonEntry ? 'medium' : 'low';
+    startupEvidence = pythonEntry ? `FastAPI entry point inferred from ${pythonEntry}` : 'FastAPI detected; main:app assumed and requires review';
+  }
+  if (!startupCommand && expressApp) {
+    startupCommand = 'npm start';
+    startupConfidence = packageJsonEntry ? 'medium' : 'low';
+    startupEvidence = 'Express detected; npm start selected';
+  }
+  if (!startupCommand && hasDockerfile) {
+    const dockerEntry = Object.entries(textByFile).find(([name]) => path.basename(name).toLowerCase() === 'dockerfile');
+    const cmdLine = dockerEntry?.[1].split(/\r?\n/).find((line) => /^\s*(CMD|ENTRYPOINT)\s+/i.test(line));
+    if (cmdLine) {
+      startupCommand = cmdLine.trim();
+      startupConfidence = 'medium';
+      startupEvidence = `${dockerEntry[0]} ${cmdLine.trim()}`;
+    }
+  }
   const unresolved = [];
   if (!backend) unresolved.push('Backend/runtime could not be identified confidently.');
   if (!operatingSystem) unresolved.push('Operating system could not be derived from source evidence.');
@@ -370,6 +439,7 @@ function analyzeDeploymentZip(zipPath) {
     evidence,
     runtime: { backend, frontend, nodeVersion, pythonVersion, operatingSystem, osConfidence },
     topology: { mode: appTopology, confidence: topologyConfidence, reason: topologyReason, frontendDetected, backendDetected, backendServesFrontend },
+    startup: { command: startupCommand, confidence: startupConfidence, evidence: startupEvidence },
     environmentVariables,
     workload,
     ai: {
@@ -500,7 +570,7 @@ async function triggerAdo(record) {
     'applicationId', 'chargeCode', 'applicationService', 'azureEnvironmentTag',
     'analysisGate', 'securityGate', 'securityFindingCount',
     'recommendedOs', 'minimumSku', 'recommendedTestSku',
-    'recommendedProdSku', 'requiredServices', 'appTopology', 'runtimeStack'
+    'recommendedProdSku', 'requiredServices', 'appTopology', 'runtimeStack', 'startupCommand'
   ]);
 
   const normalizedTemplateParameters = Object.fromEntries(
@@ -611,6 +681,16 @@ app.get('/api/admin/deployment/uploads', requireEntraAuth, async (req, res) => {
   persistDeployments();
   res.set('Cache-Control', 'no-store');
   res.json(deploymentUploads.slice(0, 25).map(({ filePath, ...metadata }) => metadata));
+});
+
+app.get('/api/admin/deployment/:uploadId/infrastructure-report.xls', requireEntraAuth, (req, res) => {
+  const record = findDeployment(req.params.uploadId);
+  if (!record) return res.status(404).json({ error: 'Deployment upload not found' });
+  const safeName = String(record.applicationName || 'application').replace(/[^a-z0-9-]/gi, '-').toLowerCase();
+  res.set('Cache-Control', 'no-store');
+  res.set('Content-Type', 'application/vnd.ms-excel; charset=utf-8');
+  res.set('Content-Disposition', `attachment; filename="infrastructure-requirements-${safeName}-${record.uploadId}.xls"`);
+  return res.send(buildInfrastructureExcelXml(record));
 });
 
 app.get('/api/admin/deployment/:uploadId/security-report.xls', requireEntraAuth, (req, res) => {

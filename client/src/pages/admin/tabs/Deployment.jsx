@@ -2,12 +2,15 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 
 const FLOW = [
   { key: 'source', title: 'Source validation', detail: 'ZIP package and file intake checks' },
-  { key: 'analysis', title: 'Source analysis', detail: 'Runtime, framework and Azure dependency discovery' },
-  { key: 'scan', title: 'Security scan', detail: 'Secrets, SAST, dependencies, IaC and container checks' },
-  { key: 'gate', title: 'Security gate', detail: 'Remediation, or eligible waiver with audit trail' },
-  { key: 'infra', title: 'Infrastructure plan', detail: 'KGS naming, tags and reuse-before-create Azure resource plan' },
-  { key: 'build', title: 'Build & deploy', detail: 'Build, package and approved App Service release' },
-  { key: 'smoke', title: 'Smoke test', detail: 'Post-deployment HTTP verification and result' },
+  { key: 'analysis', title: 'Source analysis', detail: 'Runtime, topology, startup and Azure dependency discovery' },
+  { key: 'scan', title: 'Security scan', detail: 'Secrets and sensitive file checks with remediation export' },
+  { key: 'infra', title: 'Infrastructure requirements', detail: 'Review and export proposed Azure resources and configuration' },
+  { key: 'whatif', title: 'Bicep What-if', detail: 'Preview Azure changes without applying them' },
+  { key: 'approve', title: 'Infrastructure approval', detail: 'Azure DevOps environment approval before provisioning' },
+  { key: 'infra-deploy', title: 'Infrastructure deploy', detail: 'Create/resolve all required runtime dependencies' },
+  { key: 'infra-verify', title: 'Infrastructure verification', detail: 'Validate resources, model, Search, settings and startup command' },
+  { key: 'build', title: 'Build & application deploy', detail: 'Deploy code only after infrastructure is ready' },
+  { key: 'smoke', title: 'Smoke test', detail: 'Post-deployment HTTP and dependency verification' },
 ];
 
 const ACTIVE_STAGE = {
@@ -173,6 +176,28 @@ export default function Deployment({ adminFetch }) {
     }
   };
 
+  const exportInfrastructureReport = async (record) => {
+    setError('');
+    try {
+      const response = await adminFetch(`/api/admin/deployment/${record.uploadId}/infrastructure-report.xls`);
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.error || 'Unable to export infrastructure report.');
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = `infrastructure-requirements-${record.applicationName || 'application'}-${record.uploadId}.xls`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(err?.message || 'Infrastructure report export failed.');
+    }
+  };
+
   const exportSecurityReport = async (record) => {
     setError('');
     try {
@@ -228,11 +253,14 @@ export default function Deployment({ adminFetch }) {
 
   const stageState = (stage, index, record) => {
     const current = ACTIVE_STAGE[record.pipelineStage];
-    if (index === 0) return 'done';
-    if (stage.key === 'analysis') return current === 'analysis' ? 'active' : record.sourceAnalysis ? 'done' : 'pending';
+    if (stage.key === 'source') return 'done';
+    if (stage.key === 'analysis') return record.sourceAnalysis ? 'done' : current === 'analysis' ? 'active' : 'pending';
     if (stage.key === 'scan') return record.scanSummary ? 'done' : current === 'scan' ? 'active' : 'pending';
-    if (stage.key === 'gate') return record.scanSummary ? 'done' : current === 'gate' ? 'active' : 'pending';
-    if (stage.key === 'infra') return record.infrastructurePlan ? 'done' : current === 'infra' ? 'active' : record.pipelineStatus === 'failed' ? 'blocked' : 'pending';
+    if (stage.key === 'infra') return record.infrastructureRequirements ? 'done' : current === 'infra' ? 'active' : 'pending';
+    if (stage.key === 'whatif') return record.whatIfStatus === 'completed' ? 'done' : current === 'whatif' ? 'active' : 'pending';
+    if (stage.key === 'approve') return record.infrastructureApproval === 'approved' ? 'done' : current === 'approve' ? 'active' : 'pending';
+    if (stage.key === 'infra-deploy') return record.infrastructureDeployment?.status === 'succeeded' ? 'done' : current === 'infra-deploy' ? 'active' : record.infrastructureDeployment?.status === 'failed' ? 'blocked' : 'pending';
+    if (stage.key === 'infra-verify') return record.infrastructureValidation?.ready ? 'done' : current === 'infra-verify' ? 'active' : 'pending';
     if (stage.key === 'build') return record.deploymentResult?.appName ? 'done' : current === 'build' ? 'active' : 'pending';
     if (stage.key === 'smoke') return record.deploymentResult?.status === 'succeeded' ? 'done' : record.deploymentResult?.status === 'failed' ? 'blocked' : current === 'smoke' ? 'active' : 'pending';
     return 'pending';
@@ -311,9 +339,9 @@ export default function Deployment({ adminFetch }) {
         <div className="ad-deployment-card-header"><div><h2>Recent Uploads</h2><p>Deployment records, governance metadata and decisions</p></div></div>
         {history.length === 0 ? <div className="ad-deployment-empty">No source packages uploaded yet.</div> : <div className="ad-deployment-history-list">{history.map((item) => <div className="ad-deployment-history-row ad-deployment-history-row-expanded" key={item.uploadId}><div className="ad-deployment-history-icon">ZIP</div><div className="ad-deployment-history-details"><strong>{item.filename}</strong><span>{new Date(item.createdAt).toLocaleString()} · {formatSize(item.sizeBytes)}</span><small>Application: {item.applicationName || '—'} · Proposed Web App: {item.proposedWebAppName || '—'}</small><small>Application ID: {item.applicationId || '—'} · Charge Code: {item.chargeCode || '—'}</small><small>Application Service: {item.applicationService || '—'} · Environment tag: {item.azureEnvironmentTag || '—'}</small><small>Target: {item.targetEnvironment || 'DEV'} · Status: {STATUS_LABELS[item.pipelineStatus] || item.pipelineStatus}</small>{item.pipelineStage && <small>Current stage: {item.pipelineStage} — {item.pipelineMessage}</small>}{item.pipelineRunUrl && <a href={item.pipelineRunUrl} target="_blank" rel="noreferrer">Open Azure DevOps run ↗</a>}{item.deploymentResult?.appUrl && <a href={item.deploymentResult.appUrl} target="_blank" rel="noreferrer">Open deployed app ↗</a>}{item.sourceAnalysis && <div className="ad-deployment-findings">
   <strong>Code-derived infrastructure recommendation:</strong>
-  <div>Runtime: {item.sourceAnalysis.runtime?.backend || 'Unknown'}{item.sourceAnalysis.runtime?.frontend ? ` + ${item.sourceAnalysis.runtime.frontend}` : ''} · OS: {item.sourceAnalysis.runtime?.os || 'Linux'}</div>
+  <div>Runtime: {item.sourceAnalysis.runtime?.backend || 'Unknown'}{item.sourceAnalysis.runtime?.frontend ? ` + ${item.sourceAnalysis.runtime.frontend}` : ''} · OS: {item.sourceAnalysis.runtime?.operatingSystem || 'Unknown'}</div>
   <div>Node: {item.sourceAnalysis.runtime?.nodeVersion || 'N/A'} · Python: {item.sourceAnalysis.runtime?.pythonVersion || 'N/A'}</div>
-  <div>App Service SKU: {item.sourceAnalysis.sizing?.recommendedSku || 'Review required'} · Confidence: {item.sourceAnalysis.sizing?.confidence || 'low'}</div>
+  <div>App Service SKU: {item.sourceAnalysis.sizing?.recommendedTestSku || 'Review required'} · Confidence: {item.sourceAnalysis.sizing?.confidence || 'low'}</div>
   <div>Recommended LLM: {item.sourceAnalysis.ai?.recommendedModel || 'Not required/detected'}{item.sourceAnalysis.ai?.recommendedEmbeddingModel ? ` · Embedding: ${item.sourceAnalysis.ai.recommendedEmbeddingModel}` : ''}</div>
   <div>Azure services: {enabledServices(item.sourceAnalysis.azureServices).join(', ') || 'No additional service detected'}</div>
   <small>{item.sourceAnalysis.ai?.rationale}</small>
