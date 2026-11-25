@@ -175,8 +175,8 @@ function buildInfrastructureExcelXml(record) {
     ['Key Vault',services.keyVault || envVars.some((v) => v.secret) ? 'Yes' : 'No','REUSE EXISTING ONLY','No new Key Vault','Must resolve required secrets'],
     ['Application Insights','No','SKIP','Future phase','Not provisioned'],
   ];
-  const envRows = envVars.length ? envVars.map((item) => [item.name, item.secret ? 'Secret' : 'Configuration', item.provisioning, item.secret ? 'Value not exported' : 'Resolve from infra output or approved configuration']) : [['None detected','','','']];
-  return `<?xml version="1.0"?><?mso-application progid="Excel.Sheet"?><Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"><Styles><Style ss:ID="Header"><Font ss:Bold="1" ss:Color="#FFFFFF"/><Interior ss:Color="#0B3B8F" ss:Pattern="Solid"/></Style></Styles><Worksheet ss:Name="Summary"><Table>${row(['Infrastructure Requirements',''])}${row(['Application',record.applicationName])}${row(['Application ID',record.applicationId])}${row(['Target Environment',record.targetEnvironment])}${row(['Topology',topology.mode || 'Unknown'])}${row(['Operating System',runtime.operatingSystem || 'Unknown'])}${row(['Backend Runtime',runtime.backend || 'Unknown'])}${row(['Code-derived minimum SKU',sizing.minimumSku || 'Unknown'])}${row(['Deployment policy SKU','P1v3'])}${row(['Startup Command',startup.command || 'Needs review'])}${row(['Startup Confidence',startup.confidence || 'low'])}</Table></Worksheet><Worksheet ss:Name="Azure Resources"><Table><Row ss:StyleID="Header">${['Resource','Required','Action','Configuration','Gate'].map((v)=>`<Cell><Data ss:Type="String">${v}</Data></Cell>`).join('')}</Row>${resourceRows.map(row).join('')}</Table></Worksheet><Worksheet ss:Name="Environment Variables"><Table><Row ss:StyleID="Header">${['Name','Classification','Provisioning','Value handling'].map((v)=>`<Cell><Data ss:Type="String">${v}</Data></Cell>`).join('')}</Row>${envRows.map(row).join('')}</Table></Worksheet></Workbook>`;
+  const envRows = envVars.length ? envVars.map((item) => [item.name, item.target || 'backend', item.phase || 'runtime', item.secret ? 'Secret' : 'Configuration', item.value || '', item.source || '', item.provisioning, item.status || '']) : [['None detected','','','']];
+  return `<?xml version="1.0"?><?mso-application progid="Excel.Sheet"?><Workbook xmlns="urn:schemas-microsoft-com:office:spreadsheet" xmlns:ss="urn:schemas-microsoft-com:office:spreadsheet"><Styles><Style ss:ID="Header"><Font ss:Bold="1" ss:Color="#FFFFFF"/><Interior ss:Color="#0B3B8F" ss:Pattern="Solid"/></Style></Styles><Worksheet ss:Name="Summary"><Table>${row(['Infrastructure Requirements',''])}${row(['Application',record.applicationName])}${row(['Application_ID',record.applicationId])}${row(['Target Environment',record.targetEnvironment])}${row(['Application_Service',record.applicationService])}${row(['Charge_Code',record.chargeCode])}${row(['Environment Tag',record.azureEnvironmentTag])}${row(['Topology',topology.mode || 'Unknown'])}${row(['Operating System',runtime.operatingSystem || 'Unknown'])}${row(['Backend Runtime',runtime.backend || 'Unknown'])}${row(['Code-derived minimum SKU',sizing.minimumSku || 'Unknown'])}${row(['Deployment policy SKU','P1v3'])}${row(['Startup Command',startup.command || 'Needs review'])}${row(['Startup Confidence',startup.confidence || 'low'])}</Table></Worksheet><Worksheet ss:Name="Azure Resources"><Table><Row ss:StyleID="Header">${['Resource','Required','Action','Configuration','Gate'].map((v)=>`<Cell><Data ss:Type="String">${v}</Data></Cell>`).join('')}</Row>${resourceRows.map(row).join('')}</Table></Worksheet><Worksheet ss:Name="Environment Variables"><Table><Row ss:StyleID="Header">${['Name','Target App','Phase','Classification','Proposed Value','Source','Azure Action','Status'].map((v)=>`<Cell><Data ss:Type="String">${v}</Data></Cell>`).join('')}</Row>${envRows.map(row).join('')}</Table></Worksheet><Worksheet ss:Name="Security Findings"><Table><Row ss:StyleID="Header">${['Severity','Scanner','Issue','Affected File','Risk','Recommendation','Status'].map((v)=>`<Cell><Data ss:Type="String">${v}</Data></Cell>`).join('')}</Row>${(record.scanSummary?.findings || []).map((finding) => row([finding.severity || '', finding.scanner || '', finding.title || '', finding.file || '', finding.risk || '', finding.recommendation || '', finding.status || 'Open'])).join('') || row(['','','No findings','','','','Clear'])}</Table></Worksheet></Workbook>`;
 }
 
 function analyzeDeploymentZip(zipPath) {
@@ -359,23 +359,48 @@ function analyzeDeploymentZip(zipPath) {
       while ((match = pattern.exec(text)) !== null) environmentVariableNames.add(match[1]);
     }
   }
+  const envFileValues = new Map();
   for (const [file, text] of Object.entries(textByFile)) {
     const base = path.basename(file).toLowerCase();
     if (base === '.env' || base.startsWith('.env.')) {
       for (const line of text.split(/\r?\n/)) {
-        const match = line.match(/^\s*([A-Z][A-Z0-9_]{2,})\s*=/);
-        if (match) environmentVariableNames.add(match[1]);
+        const match = line.match(/^\s*([A-Z][A-Z0-9_]{2,})\s*=\s*(.*)$/);
+        if (match) {
+          environmentVariableNames.add(match[1]);
+          envFileValues.set(match[1], match[2].trim().replace(/^['"]|['"]$/g, ''));
+        }
       }
     }
   }
   const secretNamePattern = /(KEY|SECRET|PASSWORD|TOKEN|PAT|CONNECTION_STRING|PRIVATE_KEY|CLIENT_SECRET)/i;
-  const environmentVariables = [...environmentVariableNames].sort().map((name) => ({
-    name,
-    secret: secretNamePattern.test(name),
-    provisioning: secretNamePattern.test(name)
-      ? 'existing-key-vault-or-managed-identity'
-      : 'app-setting-from-infrastructure-output-or-approved-config',
-  }));
+  const infrastructureValueResolvers = {
+    AZURE_OPENAI_ENDPOINT: 'resolved-openai-endpoint',
+    AZURE_OPENAI_DEPLOYMENT: 'resolved-llm-deployment',
+    AZURE_OPENAI_MODEL_VERSION: 'resolved-llm-version',
+    AZURE_OPENAI_EMBEDDING_DEPLOYMENT: 'resolved-embedding-deployment',
+    AZURE_SEARCH_ENDPOINT: 'new-search-endpoint',
+    AZURE_SEARCH_INDEX: 'new-search-index',
+    VITE_API_URL: 'resolved-backend-webapp-url',
+  };
+  const environmentVariables = [...environmentVariableNames].sort().map((name) => {
+    const secret = secretNamePattern.test(name);
+    const infraResolver = infrastructureValueResolvers[name] || '';
+    const rawValue = envFileValues.get(name) || '';
+    return {
+      name,
+      secret,
+      target: name.startsWith('VITE_') || name.startsWith('REACT_APP_') ? 'frontend' : 'backend',
+      phase: name.startsWith('VITE_') || name.startsWith('REACT_APP_') ? 'build-time' : 'runtime',
+      source: infraResolver ? 'infrastructure-output' : rawValue ? '.env' : 'source-reference',
+      value: secret ? 'REDACTED' : infraResolver ? `<${infraResolver}>` : rawValue || '<APPROVED_VALUE_REQUIRED>',
+      provisioning: secret
+        ? 'existing-key-vault-or-managed-identity'
+        : infraResolver
+          ? infraResolver
+          : 'app-setting-from-approved-config',
+      status: secret ? 'key-vault-mapping-required' : infraResolver ? 'resolved-during-infra-plan' : rawValue ? 'resolved-from-non-secret-env' : 'manual-value-required',
+    };
+  });
 
   // Derive startup command from explicit project configuration first, then framework entry points.
   let startupCommand = '';
@@ -427,6 +452,7 @@ function analyzeDeploymentZip(zipPath) {
   if (!operatingSystem) unresolved.push('Operating system could not be derived from source evidence.');
   if (!minimumSku) unresolved.push('App Service sizing could not be derived because runtime/OS analysis is incomplete.');
   if (!appTopology) unresolved.push('Application topology could not be determined confidently.');
+  if (!startupCommand) unresolved.push('Startup command could not be determined confidently.');
   if (services.azureOpenAI && !recommendedModel) unresolved.push('AI usage exists but no model recommendation could be derived.');
   const analysisStatus = unresolved.length ? 'needs-review' : 'complete';
   const infrastructureGate = analysisStatus === 'complete' ? 'passed' : 'blocked';
@@ -545,6 +571,7 @@ async function triggerAdo(record) {
     appTopology: adoString(topology.mode),
     runtimeStack: adoString(runtime.backend),
     runtimeVersion: adoString(runtimeVersion),
+    startupCommand: adoString(sourceAnalysis.startup?.command),
 
     environmentVariableNames: adoString(
       environmentVariables
@@ -560,6 +587,7 @@ async function triggerAdo(record) {
         .filter(Boolean)
         .join(',')
     ),
+    environmentVariablePlan: JSON.stringify(environmentVariables),
   };
 
   // Azure DevOps rejects optional string template parameters when they are sent as
@@ -850,7 +878,7 @@ app.post('/api/admin/deployment/upload', requireEntraAuth, (req, res) => {
         pipelineStatus: record.pipelineStatus,
         pipelineRunId: record.pipelineRunId,
         pipelineRunUrl: record.pipelineRunUrl,
-        message: 'Upload validated and Azure DevOps orchestration triggered. No source transfer or live deployment will occur.',
+        message: 'Infrastructure Plan generated and Azure DevOps validation started. Review the consolidated plan and What-if before approval and resource creation.',
       });
     } catch (error) {
       record.pipelineStatus = 'trigger-failed';

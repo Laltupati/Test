@@ -46,10 +46,6 @@ var commonTags = {
   Application_Service: applicationService
   Charge_Code: chargeCode
   Environment: environmentTag
-  Department: 'KGS'
-  Region: 'East US'
-  Managed_By: 'AdminDeploymentTab'
-  Deployment_ID: deploymentId
 }
 
 resource rg 'Microsoft.Resources/resourceGroups@2024-03-01' = {
