@@ -402,15 +402,15 @@ function analyzeDeploymentZip(zipPath) {
     };
   });
 
-  // Derive startup command from the uploaded codebase. Prefer explicit project configuration,
-  // then framework/entry-point evidence. Never invent a command without recording confidence/evidence.
+  // Derive startup command from explicit project configuration first, then framework evidence.
+  // The goal is to produce a valid Infrastructure Plan. Low-confidence commands remain review items,
+  // but common FastAPI/Flask/Express/Django layouts should resolve automatically.
   let startupCommand = '';
   let startupConfidence = 'low';
   let startupEvidence = '';
   let startupEntryPoint = '';
   let startupAppObject = '';
 
-  // 1. package.json: prefer scripts.start, then scripts.serve.
   const packageJsonEntries = Object.entries(textByFile).filter(([name]) => name.toLowerCase().endsWith('package.json'));
   for (const [packagePath, packageText] of packageJsonEntries) {
     try {
@@ -431,7 +431,6 @@ function analyzeDeploymentZip(zipPath) {
     } catch {}
   }
 
-  // 2. Procfile: an explicit web process is authoritative.
   const procfileEntry = Object.entries(textByFile).find(([name]) => path.basename(name).toLowerCase() === 'procfile');
   if (!startupCommand && procfileEntry) {
     const webLine = procfileEntry[1].split(/\r?\n/).find((line) => /^\s*web\s*:/.test(line));
@@ -443,16 +442,10 @@ function analyzeDeploymentZip(zipPath) {
     }
   }
 
-  // 3. startup/start/run shell scripts. Capture the first executable command after comments/shebang.
   if (!startupCommand) {
-    const startupScript = Object.entries(textByFile).find(([name]) =>
-      /(^|\/)(startup|start|run)\.sh$/i.test(name)
-    );
+    const startupScript = Object.entries(textByFile).find(([name]) => /(^|\/)(startup|start|run)\.sh$/i.test(name));
     if (startupScript) {
-      const commandLine = startupScript[1]
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .find((line) => line && !line.startsWith('#') && !/^(set|export)\s/.test(line));
+      const commandLine = startupScript[1].split(/\r?\n/).map((line) => line.trim()).find((line) => line && !line.startsWith('#') && !/^(set|export)\s/.test(line));
       if (commandLine) {
         startupCommand = commandLine;
         startupConfidence = 'high';
@@ -462,53 +455,52 @@ function analyzeDeploymentZip(zipPath) {
     }
   }
 
-  // 4. Python ASGI/WSGI discovery. Search every Python source file for app-object declarations,
-  // uvicorn.run(), or common framework factories. This handles nested paths such as backend/app/main.py.
+  // Python ASGI/WSGI analysis. Search every .py file, including routers and package __init__.py.
   if (!startupCommand && (fastapi || hasRequirements || hasPyproject)) {
     const pythonSources = Object.entries(textByFile).filter(([name]) => name.toLowerCase().endsWith('.py'));
     for (const [pythonPath, pythonText] of pythonSources) {
       const normalizedPath = pythonPath.replace(/\\/g, '/');
       const withoutPy = normalizedPath.replace(/\.py$/i, '');
       const pathParts = withoutPy.split('/').filter(Boolean);
-      // Strip the uploaded ZIP's likely wrapper/project directory while retaining importable package path.
-      const conventionalRootIndex = pathParts.findIndex((part) => ['backend', 'server', 'api', 'src', 'app'].includes(part.toLowerCase()));
-      let moduleParts = conventionalRootIndex >= 0 ? pathParts.slice(conventionalRootIndex + (['backend','server','src'].includes(pathParts[conventionalRootIndex]?.toLowerCase()) ? 1 : 0)) : pathParts.slice(-2);
+      const wrapperOffset = pathParts.length > 1 ? 1 : 0;
+      const conventionalIndex = pathParts.findIndex((part, idx) => idx >= wrapperOffset && ['backend','server','src'].includes(part.toLowerCase()));
+      let moduleParts = conventionalIndex >= 0 ? pathParts.slice(conventionalIndex + 1) : pathParts.slice(wrapperOffset);
+      if (moduleParts[moduleParts.length - 1] === '__init__') moduleParts = moduleParts.slice(0, -1);
       if (!moduleParts.length) moduleParts = [path.basename(withoutPy)];
       const moduleName = moduleParts.join('.');
 
-      const explicitUvicorn = pythonText.match(/uvicorn\.run\(\s*["']([^"']+):([^"']+)["']/i);
-      if (explicitUvicorn) {
-        startupCommand = `python -m uvicorn ${explicitUvicorn[1]}:${explicitUvicorn[2]} --host 0.0.0.0 --port 8000`;
+      // uvicorn.run(app, ...) or uvicorn.run("module:object", ...)
+      const explicitStringUvicorn = pythonText.match(/uvicorn\.run\(\s*["']([^"']+):([^"']+)["']/i);
+      if (explicitStringUvicorn) {
+        startupCommand = `python -m uvicorn ${explicitStringUvicorn[1]}:${explicitStringUvicorn[2]} --host 0.0.0.0 --port 8000`;
         startupConfidence = 'high';
-        startupEvidence = `${pythonPath} explicitly calls uvicorn.run(${explicitUvicorn[1]}:${explicitUvicorn[2]}).`;
+        startupEvidence = `${pythonPath} explicitly calls uvicorn.run with an import string.`;
         startupEntryPoint = pythonPath;
-        startupAppObject = explicitUvicorn[2];
+        startupAppObject = explicitStringUvicorn[2];
         break;
       }
 
+      const appFactoryObject = pythonText.match(/(?:^|\n)\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*create_app\s*\(/);
       const fastApiObject = pythonText.match(/(?:^|\n)\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:FastAPI|fastapi\.FastAPI)\s*\(/);
-      if (fastApiObject) {
-        startupAppObject = fastApiObject[1];
-        startupCommand = `gunicorn -w 2 -k uvicorn.workers.UvicornWorker ${moduleName}:${startupAppObject}`;
-        startupConfidence = 'high';
-        startupEvidence = `${pythonPath} defines ${startupAppObject} = FastAPI(...).`;
-        startupEntryPoint = pythonPath;
-        break;
-      }
-
       const flaskObject = pythonText.match(/(?:^|\n)\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:Flask|flask\.Flask)\s*\(/);
-      if (flaskObject) {
-        startupAppObject = flaskObject[1];
-        startupCommand = `gunicorn ${moduleName}:${startupAppObject}`;
-        startupConfidence = 'high';
-        startupEvidence = `${pythonPath} defines ${startupAppObject} = Flask(...).`;
+      const genericAsgiObject = pythonText.match(/(?:^|\n)\s*(app|api|application)\s*=\s*[A-Za-z_][A-Za-z0-9_.]*\s*\(/);
+
+      const appObject = fastApiObject?.[1] || flaskObject?.[1] || appFactoryObject?.[1] || genericAsgiObject?.[1] || '';
+      if (appObject) {
+        startupAppObject = appObject;
+        if (fastapi || /FastAPI\s*\(/.test(pythonText)) {
+          startupCommand = `gunicorn -w 2 -k uvicorn.workers.UvicornWorker ${moduleName}:${appObject}`;
+        } else {
+          startupCommand = `gunicorn ${moduleName}:${appObject}`;
+        }
+        startupConfidence = fastApiObject || flaskObject ? 'high' : 'medium';
+        startupEvidence = `${pythonPath} defines application object ${appObject}.`;
         startupEntryPoint = pythonPath;
         break;
       }
     }
   }
 
-  // 5. Django WSGI module.
   if (!startupCommand) {
     const wsgiEntry = entries.find((entry) => /(^|\/)wsgi\.py$/i.test(entry));
     if (wsgiEntry) {
@@ -523,8 +515,6 @@ function analyzeDeploymentZip(zipPath) {
     }
   }
 
-  // 6. Express/Node fallback. If no explicit script was found, infer only when a conventional
-  // server entry point exists. Otherwise leave unresolved for Infrastructure Plan review.
   if (!startupCommand && expressApp) {
     const nodeEntry = entries.find((entry) => /(^|\/)(server|index|app|api)\.(js|cjs|mjs|ts)$/i.test(entry));
     if (nodeEntry) {
@@ -535,18 +525,29 @@ function analyzeDeploymentZip(zipPath) {
     }
   }
 
-  // 7. Dockerfile CMD/ENTRYPOINT as a final explicit source of truth.
   if (!startupCommand && hasDockerfile) {
     const dockerEntry = Object.entries(textByFile).find(([name]) => path.basename(name).toLowerCase() === 'dockerfile');
-    const commandLine = dockerEntry?.[1]
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .find((line) => /^(CMD|ENTRYPOINT)\s+/i.test(line));
+    const commandLine = dockerEntry?.[1].split(/\r?\n/).map((line) => line.trim()).find((line) => /^(CMD|ENTRYPOINT)\s+/i.test(line));
     if (commandLine) {
       startupCommand = commandLine;
       startupConfidence = 'medium';
-      startupEvidence = `${dockerEntry[0]} contains ${commandLine}. Container command requires final App Service/container validation.`;
+      startupEvidence = `${dockerEntry[0]} contains ${commandLine}.`;
       startupEntryPoint = dockerEntry[0];
+    }
+  }
+
+  // Last-resort framework fallback. This is explicitly low-confidence and remains reviewable,
+  // but it allows the Infrastructure Plan to contain a concrete proposal for common layouts.
+  if (!startupCommand && fastapi) {
+    const fallbackEntry = entries.find((entry) => /(^|\/)(main|app|api|server)\.py$/i.test(entry));
+    if (fallbackEntry) {
+      const parts = fallbackEntry.replace(/\\/g, '/').replace(/\.py$/i, '').split('/').filter(Boolean);
+      const moduleName = parts.slice(-2).join('.');
+      startupCommand = `gunicorn -w 2 -k uvicorn.workers.UvicornWorker ${moduleName}:app`;
+      startupConfidence = 'low';
+      startupEvidence = `${fallbackEntry} is a conventional FastAPI entry point; app object was not directly confirmed.`;
+      startupEntryPoint = fallbackEntry;
+      startupAppObject = 'app';
     }
   }
 
