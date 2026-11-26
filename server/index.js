@@ -65,7 +65,7 @@ function findDeployment(id) {
 
 const ANALYSIS_TEXT_EXTENSIONS = new Set([
   '.js', '.jsx', '.ts', '.tsx', '.json', '.py', '.toml', '.txt', '.md',
-  '.yml', '.yaml', '.bicep', '.tf', '.env', '.ini', '.cfg', '.properties'
+  '.yml', '.yaml', '.bicep', '.tf', '.env', '.ini', '.cfg', '.properties', '.sh'
 ]);
 
 function listZipEntries(zipPath) {
@@ -187,7 +187,11 @@ function analyzeDeploymentZip(zipPath) {
   if (unsafeEntry) throw new Error(`Unsafe ZIP path detected: ${unsafeEntry}`);
 
   const lowerEntries = entries.map((entry) => entry.toLowerCase());
-  const textFiles = entries.filter((entry) => ANALYSIS_TEXT_EXTENSIONS.has(path.extname(entry).toLowerCase())).slice(0, 500);
+  const textFiles = entries.filter((entry) => {
+    const extension = path.extname(entry).toLowerCase();
+    const base = path.basename(entry).toLowerCase();
+    return ANALYSIS_TEXT_EXTENSIONS.has(extension) || ['dockerfile', 'procfile', 'startup', 'startup.sh', 'start.sh', 'run.sh'].includes(base);
+  }).slice(0, 1000);
   const textByFile = Object.fromEntries(textFiles.map((entry) => [entry, readZipText(zipPath, entry)]));
   const corpus = Object.entries(textByFile).map(([name, text]) => `\n--- ${name} ---\n${text}`).join('\n').slice(0, 8 * 1024 * 1024);
   const lower = corpus.toLowerCase();
@@ -202,6 +206,11 @@ function analyzeDeploymentZip(zipPath) {
   const react = /["']react["']\s*:|from\s+["']react["']/.test(lower);
   const fastapi = /fastapi|uvicorn|gunicorn/.test(lower);
   const expressApp = /["']express["']\s*:|require\(["']express["']\)/.test(lower);
+  const flaskApp = /from\s+flask\s+import\s+flask|flask\.flask|flask\s*\(/.test(lower);
+  const djangoApp = /django|manage\.py|wsgi\.py/.test(lower);
+  const streamlitApp = /streamlit|st\.(title|header|write|set_page_config)/.test(lower);
+  const gradioApp = /gradio|gr\.(interface|blocks)/.test(lower);
+  const dashApp = /from\s+dash\s+import|dash\.dash|dash\s*\(/.test(lower);
   if (react) addEvidence('runtime', 'React usage detected in source/dependencies.');
   if (fastapi) addEvidence('runtime', 'FastAPI/Uvicorn/Gunicorn pattern detected.');
   if (expressApp) addEvidence('runtime', 'Express usage detected.');
@@ -210,7 +219,7 @@ function analyzeDeploymentZip(zipPath) {
 
   const nodeVersion = (corpus.match(/["']node["']\s*:\s*["'][^0-9]*([0-9]+(?:\.[0-9]+)?)/i) || [])[1] || null;
   const pythonVersion = (corpus.match(/python(?:_version)?\s*[=:"' ]+([0-9]+\.[0-9]+)/i) || [])[1] || null;
-  const backend = fastapi ? 'FastAPI' : expressApp ? 'Express' : (hasRequirements || hasPyproject) ? 'Python' : hasPackageJson ? 'Node.js' : null;
+  const backend = fastapi ? 'FastAPI' : flaskApp ? 'Flask' : djangoApp ? 'Django' : streamlitApp ? 'Streamlit' : gradioApp ? 'Gradio' : dashApp ? 'Dash' : expressApp ? 'Express' : (hasRequirements || hasPyproject) ? 'Python' : hasPackageJson ? 'Node.js' : null;
   const frontend = react ? 'React' : null;
 
   let operatingSystem = null;
@@ -311,7 +320,7 @@ function analyzeDeploymentZip(zipPath) {
   ) && expressApp;
 
   const frontendDetected = Boolean(frontendManifestEntries.length) || frontendConfigDetected || frontendSourceDetected || react;
-  const backendDetected = Boolean(backendManifestEntries.length) || pythonBackendEntryDetected || nodeBackendEntryDetected || fastapi || expressApp;
+  const backendDetected = Boolean(backendManifestEntries.length) || pythonBackendEntryDetected || nodeBackendEntryDetected || fastapi || flaskApp || djangoApp || streamlitApp || gradioApp || dashApp || expressApp;
   const backendServesFrontend = /express\.static|serve-static|sendfile|send_file|staticfiles|mount\([^)]*static|client\/dist|frontend\/dist|web\/dist|ui\/dist|index\.html/.test(lower);
 
   let appTopology = null;
@@ -411,6 +420,21 @@ function analyzeDeploymentZip(zipPath) {
   let startupEntryPoint = '';
   let startupAppObject = '';
 
+  const zipRoot = (() => {
+    const roots = entries.map((entry) => entry.replace(/\\/g, '/').split('/').filter(Boolean)[0]).filter(Boolean);
+    return roots.length && roots.every((value) => value === roots[0]) ? roots[0] : '';
+  })();
+  const relativeZipPath = (entry) => {
+    const normalized = entry.replace(/\\/g, '/').replace(/^\/+/, '');
+    return zipRoot && normalized.startsWith(`${zipRoot}/`) ? normalized.slice(zipRoot.length + 1) : normalized;
+  };
+  const pythonModuleFromEntry = (entry) => {
+    const parts = relativeZipPath(entry).replace(/\.py$/i, '').split('/').filter(Boolean);
+    while (parts.length && ['backend', 'server', 'src', 'python'].includes(parts[0].toLowerCase())) parts.shift();
+    if (parts[parts.length - 1] === '__init__') parts.pop();
+    return parts.join('.');
+  };
+
   const packageJsonEntries = Object.entries(textByFile).filter(([name]) => name.toLowerCase().endsWith('package.json'));
   for (const [packagePath, packageText] of packageJsonEntries) {
     try {
@@ -455,19 +479,32 @@ function analyzeDeploymentZip(zipPath) {
     }
   }
 
+  const pythonSourcesForStartup = Object.entries(textByFile).filter(([name]) => name.toLowerCase().endsWith('.py'));
+
+  if (!startupCommand && streamlitApp) {
+    const candidate = pythonSourcesForStartup.find(([, text]) => /streamlit|st\.(title|header|write|set_page_config)/i.test(text));
+    if (candidate) {
+      startupEntryPoint = relativeZipPath(candidate[0]);
+      startupCommand = `python -m streamlit run ${startupEntryPoint} --server.address 0.0.0.0 --server.port 8000`;
+      startupConfidence = 'high';
+      startupEvidence = `${candidate[0]} contains Streamlit application calls.`;
+    }
+  }
+  if (!startupCommand && gradioApp) {
+    const candidate = pythonSourcesForStartup.find(([, text]) => /gr\.(Interface|Blocks)|gradio\.(Interface|Blocks)/.test(text));
+    if (candidate) {
+      startupEntryPoint = relativeZipPath(candidate[0]);
+      startupCommand = `python ${startupEntryPoint}`;
+      startupConfidence = 'medium';
+      startupEvidence = `${candidate[0]} contains a Gradio application.`;
+    }
+  }
+
   // Python ASGI/WSGI analysis. Search every .py file, including routers and package __init__.py.
   if (!startupCommand && (fastapi || hasRequirements || hasPyproject)) {
     const pythonSources = Object.entries(textByFile).filter(([name]) => name.toLowerCase().endsWith('.py'));
     for (const [pythonPath, pythonText] of pythonSources) {
-      const normalizedPath = pythonPath.replace(/\\/g, '/');
-      const withoutPy = normalizedPath.replace(/\.py$/i, '');
-      const pathParts = withoutPy.split('/').filter(Boolean);
-      const wrapperOffset = pathParts.length > 1 ? 1 : 0;
-      const conventionalIndex = pathParts.findIndex((part, idx) => idx >= wrapperOffset && ['backend','server','src'].includes(part.toLowerCase()));
-      let moduleParts = conventionalIndex >= 0 ? pathParts.slice(conventionalIndex + 1) : pathParts.slice(wrapperOffset);
-      if (moduleParts[moduleParts.length - 1] === '__init__') moduleParts = moduleParts.slice(0, -1);
-      if (!moduleParts.length) moduleParts = [path.basename(withoutPy)];
-      const moduleName = moduleParts.join('.');
+      const moduleName = pythonModuleFromEntry(pythonPath);
 
       // uvicorn.run(app, ...) or uvicorn.run("module:object", ...)
       const explicitStringUvicorn = pythonText.match(/uvicorn\.run\(\s*["']([^"']+):([^"']+)["']/i);
@@ -483,9 +520,11 @@ function analyzeDeploymentZip(zipPath) {
       const appFactoryObject = pythonText.match(/(?:^|\n)\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*create_app\s*\(/);
       const fastApiObject = pythonText.match(/(?:^|\n)\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:FastAPI|fastapi\.FastAPI)\s*\(/);
       const flaskObject = pythonText.match(/(?:^|\n)\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:Flask|flask\.Flask)\s*\(/);
-      const genericAsgiObject = pythonText.match(/(?:^|\n)\s*(app|api|application)\s*=\s*[A-Za-z_][A-Za-z0-9_.]*\s*\(/);
+      const genericAsgiObject = pythonText.match(/(?:^|\n)\s*(app|api|application|server)\s*=\s*[A-Za-z_][A-Za-z0-9_.]*\s*\(/);
+      const factoryObject = pythonText.match(/(?:^|\n)\s*(app|api|application|server)\s*=\s*(?:create|build|get|init|make)_[A-Za-z0-9_]+\s*\(/i);
+      const decoratedObject = pythonText.match(/@([A-Za-z_][A-Za-z0-9_]*)\.(?:get|post|put|delete|patch|route)\s*\(/);
 
-      const appObject = fastApiObject?.[1] || flaskObject?.[1] || appFactoryObject?.[1] || genericAsgiObject?.[1] || '';
+      const appObject = fastApiObject?.[1] || flaskObject?.[1] || appFactoryObject?.[1] || factoryObject?.[1] || genericAsgiObject?.[1] || decoratedObject?.[1] || '';
       if (appObject) {
         startupAppObject = appObject;
         if (fastapi || /FastAPI\s*\(/.test(pythonText)) {
@@ -541,8 +580,7 @@ function analyzeDeploymentZip(zipPath) {
   if (!startupCommand && fastapi) {
     const fallbackEntry = entries.find((entry) => /(^|\/)(main|app|api|server)\.py$/i.test(entry));
     if (fallbackEntry) {
-      const parts = fallbackEntry.replace(/\\/g, '/').replace(/\.py$/i, '').split('/').filter(Boolean);
-      const moduleName = parts.slice(-2).join('.');
+      const moduleName = pythonModuleFromEntry(fallbackEntry);
       startupCommand = `gunicorn -w 2 -k uvicorn.workers.UvicornWorker ${moduleName}:app`;
       startupConfidence = 'low';
       startupEvidence = `${fallbackEntry} is a conventional FastAPI entry point; app object was not directly confirmed.`;
