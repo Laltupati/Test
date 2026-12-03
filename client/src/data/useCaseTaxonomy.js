@@ -120,6 +120,7 @@ export const USE_CASE_TAXONOMY = {
       'pro-manager'
     ],
     'horizontal': [
+      'sales-ai-hub',
       'proscreener',
       'natural-language-data-querying',
       // 'archi-made-easy',
@@ -137,6 +138,7 @@ export const USE_CASE_TAXONOMY = {
     // 'financial-outlook-generator': ['Corporate Services'],
     //'power-bi-publication-scoreboard': ['Customer & Operations', 'Corporate Services', 'Technology Solutions'],
     'kpmg-agenda-creator': ['AI Agenda Assistant'],
+    'sales-ai-hub': ['Sales AI Hub'],
     'advisor-intelligence': ['Advisor Research Assistant'],
     //'bank-complaint-automation': ['Customer & Operations'],
     'augmented-insights-discovery': ['Insight Discovery Engine'],

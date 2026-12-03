@@ -1,4 +1,13 @@
 const toolDetails = {
+  "sales-ai-hub": {
+    title: "Sales AI Hub",
+    overview:
+      "Sales AI Hub is an AI-focused application for sales teams, available through the GenAI Playground.",
+    capabilities: [
+      "Access the Sales AI Hub from the GenAI Playground."
+    ]
+  },
+
   "proscreener": {
     title: "Proscreener",
     overview:

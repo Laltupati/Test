@@ -1,5 +1,21 @@
 const useCases = [
   {
+    id: "sales-ai-hub",
+    title: "Sales AI Hub",
+    domain: ["horizontal"],
+    subLob: "Cross-Industry",
+    technologies: ["agent-ai"],
+    capabilities: [],
+    description: "An AI hub for sales teams, available through the GenAI Playground.",
+    domainLabel: "Horizontal / Sales",
+    status: "Live", statusClass: "s-live", color: "#0051BA", icon: "Users",
+    output: [], tools: [],
+    launchUrl: "https://ue-kgs-salesai-ebhcf0g2dvckb2eb.eastus-01.azurewebsites.net/",
+    tags: {
+      "corporate-services": ["Sales Acceleration"],
+    },
+  },
+  {
     id: "proscreener",
     title: "Proscreener",
     domain: ["horizontal", "hr", "cv-screener", "infrastructure-governance-healthcare", "healthcare"],
@@ -355,13 +371,24 @@ useCases.forEach((useCase) => {
   if (adminMonitoringMetadata[useCase.id]) Object.assign(useCase, adminMonitoringMetadata[useCase.id]);
 });
 
-// Centralized ownership policy: every catalog application routes owner alerts
-// and displays the same accountable owner. Keep this after metadata merging so
-// legacy per-application values cannot override the requested owner.
+// Ownership is applied after metadata merging so stale per-app values cannot
+// override the requested owner assignments. Unlisted apps retain the default.
 const DEFAULT_APPLICATION_OWNER = 'laltupati@kpmg.com';
+const APPLICATION_OWNERS = {
+  'sales-ai-hub': 'pritammohapatra@kpmg.com',
+  'synthdataforge': 'pritammohapatra@kpmg.com',
+  'advisor-intelligence': 'pritammohapatra@kpmg.com',
+  'resume-creator': 'laltupati@kpmg.com',
+  'kpmg-agenda-creator': 'pritammohapatra@kpmg.com',
+  'proscreener': 'laltupati@kpmg.com',
+  'pro-manager': 'laltupati@kpmg.com',
+  'augmented-insights-discovery': 'rahulms@kpmg.com',
+  'natural-language-data-querying': 'rahulms@kpmg.com',
+};
 useCases.forEach((useCase) => {
-  useCase.owner = DEFAULT_APPLICATION_OWNER;
-  useCase.ownerEmail = DEFAULT_APPLICATION_OWNER;
+  const ownerEmail = APPLICATION_OWNERS[useCase.id] || DEFAULT_APPLICATION_OWNER;
+  useCase.owner = ownerEmail;
+  useCase.ownerEmail = ownerEmail;
 });
 
 const systemHealth = [

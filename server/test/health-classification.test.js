@@ -63,12 +63,36 @@ test('Resume Creator requires its exact configured Azure OpenAI API-key setting'
   assert.deepEqual(Array.from(group.roles), ['backend']);
 });
 
-test('all monitored applications retain the requested owner email', () => {
+test('Sales AI Hub is onboarded with the requested owner and launch URL', () => {
   const { useCases } = require('../data');
-  assert.ok(useCases.length > 0);
-  for (const useCase of useCases) {
-    assert.equal(useCase.ownerEmail, 'laltupati@kpmg.com', `${useCase.id} owner email`);
+  const salesAiHub = useCases.find((item) => item.id === 'sales-ai-hub');
+  assert.ok(salesAiHub);
+  assert.equal(salesAiHub.title, 'Sales AI Hub');
+  assert.equal(salesAiHub.ownerEmail, 'pritammohapatra@kpmg.com');
+  assert.equal(salesAiHub.launchUrl, 'https://ue-kgs-salesai-ebhcf0g2dvckb2eb.eastus-01.azurewebsites.net/');
+});
+
+test('applications use the ownership emails supplied for the listed app services', () => {
+  const { useCases } = require('../data');
+  const ownersById = {
+    'sales-ai-hub': 'pritammohapatra@kpmg.com',
+    synthdataforge: 'pritammohapatra@kpmg.com',
+    'advisor-intelligence': 'pritammohapatra@kpmg.com',
+    'resume-creator': 'laltupati@kpmg.com',
+    'kpmg-agenda-creator': 'pritammohapatra@kpmg.com',
+    proscreener: 'laltupati@kpmg.com',
+    'pro-manager': 'laltupati@kpmg.com',
+    'augmented-insights-discovery': 'rahulms@kpmg.com',
+    'natural-language-data-querying': 'rahulms@kpmg.com',
+  };
+  for (const [id, ownerEmail] of Object.entries(ownersById)) {
+    const useCase = useCases.find((item) => item.id === id);
+    assert.ok(useCase, `${id} is present in the catalog`);
+    assert.equal(useCase.ownerEmail, ownerEmail, `${id} owner email`);
+    assert.equal(useCase.owner, ownerEmail, `${id} displayed owner`);
   }
+  const unlistedApp = useCases.find((item) => item.id === 'qualiverse-ai');
+  assert.equal(unlistedApp.ownerEmail, 'laltupati@kpmg.com');
 });
 
 test('transient Azure OpenAI 503 is high for multi-cycle confirmation, not immediate critical', () => {

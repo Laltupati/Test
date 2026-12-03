@@ -710,6 +710,13 @@ const financialServicesScenarios = {
       solutions: ['kpmg-agenda-creator'],
     },
     {
+      id: 'sales-ai-hub',
+      label: 'Sales AI Hub',
+      description: 'Access the Sales AI Hub from the GenAI Playground.',
+      role: 'Sales Manager',
+      solutions: ['sales-ai-hub'],
+    },
+    {
       id: 'advisor-intel',
       label: 'Advisor Intelligence',
       description: 'Automate agenda generation for advisor fund meetings by analysing fund details and context.',
