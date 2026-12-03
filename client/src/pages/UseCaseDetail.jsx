@@ -357,13 +357,6 @@ const ENRICHMENT = {
   }
 };
 
-// Keep the ownership shown on every application detail page aligned with the
-// Admin health dashboard and owner-notification recipient.
-Object.values(ENRICHMENT).forEach((details) => {
-  details.owner = 'laltupati@kpmg.com';
-  details.email = 'laltupati@kpmg.com';
-});
-
 const UseCaseDetail = ({
   toolId,
   allUseCases,
@@ -405,6 +398,7 @@ const UseCaseDetail = ({
   }
 
   const enrichment = ENRICHMENT[useCase.id] || ENRICHMENT['kpmg-agenda-creator'];
+  const productOwnerEmail = useCase.ownerEmail || useCase.owner || enrichment.email || enrichment.owner;
   const authenticDetails = toolDetails[useCase.id] || {};
   const overviewText = authenticDetails.overview || useCase.overview || useCase.description || enrichment.overview;
   const capabilitiesList = useCase.keyCapabilities || authenticDetails.capabilities || enrichment.benefits || [];
@@ -645,11 +639,11 @@ const UseCaseDetail = ({
             <div className="ucd-sidebar-value">{enrichment.sponsor}</div>
 
             <div className="ucd-sidebar-label">Product Owner</div>
-            <div className="ucd-sidebar-value">{enrichment.owner}</div>
+            <div className="ucd-sidebar-value">{productOwnerEmail}</div>
 
             {/* <button className="ucd-contact-btn"><AppIcon name="Mail" size={14} /> Contact Owner</button> */}
             <a
-              href={`mailto:${enrichment.email}`}
+              href={`mailto:${productOwnerEmail}`}
               className="ucd-contact-btn"
             >
               <AppIcon name="Mail" size={14} />
