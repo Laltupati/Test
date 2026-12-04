@@ -49,7 +49,7 @@
 //     sublabel: 'Technology, Media & Telecommunications',
 //     icon: '📡',
 //     accent: 'blue',
-//   #  color: '#0051BA',
+//     color: '#0051BA',
 //   },
 //   {
 //     id: 'healthcare',
