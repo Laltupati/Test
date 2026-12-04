@@ -6,7 +6,7 @@ const useCases = [
     subLob: "Cross-Industry",
     technologies: ["agent-ai"],
     capabilities: [],
-    description: "An AI hub for sales teams, available through the GenAI Playground.",
+    description: "A real-time AI voice assistant for sales teams to find leads, schedule outreach, prepare for engagement, and manage follow-ups.",
     domainLabel: "Horizontal / Sales",
     status: "Live", statusClass: "s-live", color: "#0051BA", icon: "Users",
     output: [], tools: [],

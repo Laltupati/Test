@@ -2,9 +2,15 @@ const toolDetails = {
   "sales-ai-hub": {
     title: "Sales AI Hub",
     overview:
-      "Sales AI Hub is an AI-focused application for sales teams, available through the GenAI Playground.",
+      "Sales AI Hub is an AI-powered sales pipeline workspace centered on Maya, a real-time voice assistant. It helps sales teams find leads, plan outreach, prepare for conversations, get coaching on objections, and manage follow-up tasks through a connected set of sales workflows.",
     capabilities: [
-      "Access the Sales AI Hub from the GenAI Playground."
+      "Maya Voice Assistant & Pipeline Navigation: Provides a real-time voice interface for navigating sales workflows and asking questions about the sales pipeline.",
+
+      "Lead Discovery & Outreach Scheduling: Helps users find relevant leads, such as ESG-focused advisors in a selected location, and schedule outreach.",
+
+      "Sales Preparation & Objection Coaching: Supports meeting preparation and offers coaching prompts for handling sales objections, including fee concerns.",
+
+      "Sales Workflow & Follow-Up Management: Brings together lead management, scheduling, preparation, engagement, follow-up tasks, and sales performance tools."
     ]
   },
 

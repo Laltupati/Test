@@ -70,6 +70,8 @@ test('Sales AI Hub is onboarded with the requested owner and launch URL', () => 
   assert.equal(salesAiHub.title, 'Sales AI Hub');
   assert.equal(salesAiHub.ownerEmail, 'pritammohapatra@kpmg.com');
   assert.equal(salesAiHub.launchUrl, 'https://ue-kgs-salesai-ebhcf0g2dvckb2eb.eastus-01.azurewebsites.net/');
+  assert.match(salesAiHub.overview, /Maya, a real-time voice assistant/);
+  assert.ok(salesAiHub.keyCapabilities.some((capability) => capability.startsWith('Lead Discovery & Outreach Scheduling:')));
 });
 
 test('applications use the ownership emails supplied for the listed app services', () => {
