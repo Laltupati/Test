@@ -27,7 +27,7 @@ const useCases = [
     status: "Live", statusClass: "s-live", color: "#4178D9", icon: "UserSearch",
     image: "/img_proscreener.jpg",
     output: ["PDF", "DOCX"], tools: ["Azure OpenAI", "Doc Intelligence"],
-    launchUrl: "https://proscreener-h2fjfthwd7g3hmez.eastus-01.azurewebsites.net/",
+    launchUrl: "https://ue-kgs-proscreener-cufudbbkcneydghg.eastus-01.azurewebsites.net/",
     tags: {
       "corporate-services": ["Human Capital", "People and Org", "HR Strategy and Transformation"],
     },

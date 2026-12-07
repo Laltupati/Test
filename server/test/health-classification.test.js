@@ -97,6 +97,13 @@ test('applications use the ownership emails supplied for the listed app services
   assert.equal(unlistedApp.ownerEmail, 'laltupati@kpmg.com');
 });
 
+test('Proscreener catalog launches the supplied App Service URL', () => {
+  const { useCases } = require('../data');
+  const proscreener = useCases.find((item) => item.id === 'proscreener');
+  assert.ok(proscreener);
+  assert.equal(proscreener.launchUrl, 'https://ue-kgs-proscreener-cufudbbkcneydghg.eastus-01.azurewebsites.net/');
+});
+
 test('transient Azure OpenAI 503 is high for multi-cycle confirmation, not immediate critical', () => {
   assert.equal(severity('Azure OpenAI request failed: HTTP 503 service unavailable', 'Application Insights Dependency', 'Error'), 'high');
 });
