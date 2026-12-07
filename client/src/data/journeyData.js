@@ -48,7 +48,7 @@
 //     label: 'TMT',
 //     sublabel: 'Technology, Media & Telecommunications',
 //     icon: '📡',
-//    # accent: 'blue',
+//     accent: 'blue',
 //     color: '#0051BA',
 //   },
 //   {
