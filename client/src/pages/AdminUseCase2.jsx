@@ -21,7 +21,7 @@ const defaultCostPeriod = () => {
 };
 
 const hasUsableCostSnapshot = (data) => {
-  if (!data || data.configured === false || data.costAvailable === false) return false;
+  if (!data || data.configured === false || data.costAvailable === false || data.costQuerySource !== 'cost-details-report') return false;
   const capturedAt = Date.parse(data.asOf || '');
   if (!Number.isFinite(capturedAt) || Date.now() - capturedAt < 0 || Date.now() - capturedAt > MAX_COST_SNAPSHOT_AGE_MS) return false;
   if (data.costAvailable === true && data.totalCost != null && Number.isFinite(Number(data.totalCost))) return true;

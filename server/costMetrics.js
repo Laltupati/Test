@@ -3,7 +3,7 @@
  *
  * Supports multiple resource groups associated with GenAI Playground apps.
  * Data sources:
- *   - Azure Cost Management: billed month-to-date cost + daily trend.
+ *   - Azure Cost Details Report: billed cost snapshots, refreshed asynchronously.
  *   - Azure Resource Manager: resource inventory per resource group.
  *   - Azure Monitor Metrics: Azure OpenAI token/request/cache telemetry.
  *
@@ -30,6 +30,7 @@ const BUDGET_NAME = process.env.AZURE_BUDGET_NAME;
 const BUDGET_OVERRIDE = Number(process.env.AZURE_COST_MONTHLY_BUDGET || 0) || null;
 const CACHE_TTL_MS = Number(process.env.AZURE_COST_CACHE_TTL_MS || 5 * 60 * 1000);
 const MAX_STALE_COST_AGE_MS = 20 * 60 * 1000;
+const COST_REPORT_REFRESH_AFTER_MS = 10 * 60 * 1000;
 const COST_RETRY_ATTEMPTS = Math.max(1, Number(process.env.AZURE_COST_RETRY_ATTEMPTS || 2));
 const COST_RETRY_BASE_MS = Math.max(500, Number(process.env.AZURE_COST_RETRY_BASE_MS || 3000));
 const COST_THROTTLE_COOLDOWN_MS = Math.max(5 * 60 * 1000, Number(process.env.AZURE_COST_THROTTLE_COOLDOWN_MS || 10 * 60 * 1000));
@@ -61,11 +62,30 @@ function effectiveCacheTtlMs(data) {
 }
 
 function hasUsableCostSnapshot(data, now = Date.now()) {
-  if (!data || data.configured === false || data.costAvailable === false) return false;
+  if (!data || data.configured === false || data.costAvailable === false || data.costQuerySource !== 'cost-details-report') return false;
   const capturedAt = Date.parse(data.asOf || '');
   if (!Number.isFinite(capturedAt) || now - capturedAt < 0 || now - capturedAt > MAX_STALE_COST_AGE_MS) return false;
   const hasTotal = data.totalCost != null && Number.isFinite(Number(data.totalCost));
   return hasTotal;
+}
+
+function findCachedCostSnapshot(useCases, period) {
+  const candidates = new Map();
+  for (const [key, entry] of cache.entries()) if (entry?.data) candidates.set(key, entry.data);
+  for (const [key, data] of lastSuccessful.entries()) if (data) candidates.set(key, data);
+
+  const configuredGroups = uniqueResourceGroups(discoverResourceGroups(useCases, parseAppMap())).map(rgKey).sort();
+  const matches = [...candidates.entries()].filter(([, data]) => {
+    if (!hasUsableCostSnapshot(data)) return false;
+    if (data.period?.startDate !== period.startDate || data.period?.endDate !== period.endDate) return false;
+    if (INCLUDE_ALL_RESOURCE_GROUPS) return data.allSubscriptionResourceGroups === true;
+    const snapshotGroups = uniqueResourceGroups(data.resourceGroups || []).map(rgKey).sort();
+    return data.allSubscriptionResourceGroups !== true
+      && snapshotGroups.length === configuredGroups.length
+      && snapshotGroups.every((group, index) => group === configuredGroups[index]);
+  });
+  matches.sort((a, b) => Date.parse(b[1].asOf) - Date.parse(a[1].asOf));
+  return matches.length ? { key: matches[0][0], data: matches[0][1] } : null;
 }
 
 function scheduleBackgroundCostRefresh(key, useCases, options) {
@@ -329,8 +349,8 @@ function scheduleCostDetailsPoll(key, job, response) {
 }
 
 async function tryCostDetailsReportFallback(resourceGroups, period, allSubscriptionResourceGroups = false) {
-  // Generate Cost Details is Microsoft's supported detailed-cost API and is
-  // used as a fallback when the interactive Query endpoint is throttled.
+  // Generate Cost Details is the dashboard's report source. The UI serves a
+  // recent completed snapshot immediately while this operation refreshes in the background.
   // It supports up to one month per request; the dashboard's current-month and
   // custom intra-month ranges therefore work without issuing per-RG fan-out.
   const start = new Date(`${period.startDate}T00:00:00Z`);
@@ -892,8 +912,28 @@ async function querySubscriptionDailySnapshot(resourceGroups, period, allSubscri
   })).filter(x => x.date && (allSubscriptionResourceGroups || wanted.has(rgKey(x.resourceGroup))));
 }
 
-async function loadCostRows(resourceGroups, period, allSubscriptionResourceGroups = false) {
+async function loadCostRows(resourceGroups, period, allSubscriptionResourceGroups = false, options = {}) {
   const warnings = [];
+  if (options.costReportOnly) {
+    const report = await tryCostDetailsReportFallback(resourceGroups, period, allSubscriptionResourceGroups);
+    if (report?.costAvailable) return report;
+    if (report?.pending) {
+      return {
+        costRows: [], dailyRows: [], totalCost: null, groupTotals: [],
+        source: 'cost-details-pending',
+        warnings: report.warning ? [report.warning] : [],
+        throttled: false, costAvailable: false, costDetailsPending: true,
+        retryAfterSeconds: report.retryAfterSeconds || 15,
+      };
+    }
+    return {
+      costRows: [], dailyRows: [], totalCost: null, groupTotals: [],
+      source: 'cost-details-unavailable',
+      warnings: report?.warning ? [report.warning] : [],
+      throttled: false, costAvailable: false,
+    };
+  }
+
   try {
     const snapshot = await querySubscriptionCostSnapshot(resourceGroups, period, allSubscriptionResourceGroups);
     let dailyRows = [];
@@ -1414,6 +1454,21 @@ async function getCostIntelligence(useCases = [], options = {}) {
   if (!SUBSCRIPTION_ID) return { configured: false, reason: 'AZURE_SUBSCRIPTION_ID is not configured.' };
 
   const period = normalizePeriod(options);
+  if (options.costReportOnly && !options._backgroundRefresh) {
+    const saved = findCachedCostSnapshot(useCases, period);
+    if (saved) {
+      const ageMs = Date.now() - Date.parse(saved.data.asOf);
+      const refreshDue = options.force || saved.data.costDetailsPending || ageMs >= COST_REPORT_REFRESH_AFTER_MS;
+      if (!refreshDue) return { ...saved.data, stale: false, partial: false };
+
+      const snapshot = staleCostSnapshot(saved.data);
+      if (!saved.data.costDetailsPending) snapshot.retryAfterSeconds = 2;
+      cache.set(saved.key, { at: Date.now(), data: snapshot });
+      scheduleBackgroundCostRefresh(saved.key, useCases, options);
+      return snapshot;
+    }
+  }
+
   const appMap = parseAppMap();
   const scope = await resolveResourceGroupScope(useCases, appMap);
   const resourceGroups = scope.resourceGroups;
@@ -1447,7 +1502,7 @@ async function getCostIntelligence(useCases = [], options = {}) {
       ? listSubscriptionResources()
       : Promise.allSettled(resourceGroups.map(rg => listResourcesForGroup(rg)));
     const [costLoad, resourceInventoryResult] = await Promise.all([
-      loadCostRows(resourceGroups, period, allSubscriptionResourceGroups),
+      loadCostRows(resourceGroups, period, allSubscriptionResourceGroups, options),
       resourceInventoryPromise,
     ]);
     warnings.push(...costLoad.warnings);
@@ -1839,7 +1894,7 @@ async function getCostIntelligence(useCases = [], options = {}) {
       costDetailsPending: !!costLoad.costDetailsPending,
       cacheTtlMinutes: Math.round(CACHE_TTL_MS / 60000),
       notes: [
-        'Azure ActualCost is the billed-cost source of truth. Interactive Query is preferred; Generate Cost Details Report is the automatic fallback when Query is throttled.',
+        'Azure ActualCost comes from the Azure Cost Details Report. A completed report snapshot is served immediately and refreshed asynchronously.',
         allSubscriptionResourceGroups ? 'Resource groups and resources are auto-discovered subscription-wide; AZURE_COST_RESOURCE_GROUPS is not required for coverage.' : 'Resource-group coverage is limited to configured/discovered application RGs.',
         'Azure OpenAI input/output/request metrics are read from Azure Monitor and split by ModelDeploymentName when the metric exposes that dimension.',
         'LLM input/output/cache cost is classified from the Cost Management Meter field; token telemetry is not used to estimate billed cost.',

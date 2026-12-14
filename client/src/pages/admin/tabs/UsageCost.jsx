@@ -165,13 +165,15 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
   const capturedAt = Number.isFinite(captureTimestamp) ? new Date(captureTimestamp).toLocaleString() : null;
   const snapshotAgeMinutes = Number.isFinite(captureTimestamp) ? Math.max(0, Math.floor((Date.now() - captureTimestamp) / 60000)) : null;
   const snapshotAge = snapshotAgeMinutes == null ? '' : snapshotAgeMinutes < 1 ? 'less than 1 minute ago' : `${snapshotAgeMinutes} minutes ago`;
+  const costSourceLabel = viewCost.costQuerySource === 'cost-details-report' ? 'AZURE COST REPORT' : 'AZURE COST MANAGEMENT';
   const captureStatus = waitingForInitialData
     ? 'WAITING FOR AZURE DATA'
     : !costDataAvailable
       ? 'AWAITING VALID COST DATA'
-      : viewCost.stale || costError
-        ? `CACHED DATA · ${snapshotAge || 'recently captured'}`
-        : `LIVE DATA · ${snapshotAge || 'just captured'}`;
+      : `${costSourceLabel} · COLLECTED ${snapshotAge || 'just now'}`;
+  const sourceStatusLabel = status => status === 'cached'
+    ? `COLLECTED ${snapshotAge || 'EARLIER'}`
+    : String(status || 'unknown').toUpperCase();
   const groups = (cost?.byResourceGroup?.length ? cost.byResourceGroup : (cost?.resourceGroups || []).map(name => ({ name, amount: null })));
   const services = cost?.byService || [];
   const regions = cost?.byRegion || [];
@@ -329,7 +331,7 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
 
   return <div className="uc2-page">
     <div className="uc2-toolbar">
-      <div><div className="uc2-eyebrow">AZURE FINOPS + GENAI OBSERVABILITY</div><h1>Usage & Cost</h1><p>Live Azure Cost Analysis and Azure OpenAI token telemetry. No end-user data is collected.</p></div>
+      <div><div className="uc2-eyebrow">AZURE FINOPS + GENAI OBSERVABILITY</div><h1>Usage & Cost</h1><p>Azure ActualCost report and Azure OpenAI token telemetry. No end-user data is collected.</p></div>
       <div className="uc2-controls">
         <label>From<input type="date" value={startDate} max={endDate || isoToday()} onChange={e=>setStartDate(e.target.value)} /></label>
         <label>To<input type="date" value={endDate} min={startDate} max={isoToday()} onChange={e=>setEndDate(e.target.value)} /></label>
@@ -346,11 +348,11 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
       </div>
     )}
     <div className="uc2-meta-row uc2-source-status">
-      <span>Cost: <b>{String(viewCost.sourceStatus?.cost || (viewCost.stale?'cached':'unknown')).toUpperCase()}</b></span>
-      <span>Daily trend: <b>{String(viewCost.sourceStatus?.daily||'unknown').toUpperCase()}</b></span>
-      <span>Distributions: <b>{String(viewCost.sourceStatus?.distributions||'unknown').toUpperCase()}</b></span>
-      <span>LLM billing: <b>{String(viewCost.sourceStatus?.llmBilling||'unknown').toUpperCase()}</b></span>
-      <span>LLM telemetry: <b>{String(viewCost.sourceStatus?.llmTelemetry||'unknown').toUpperCase()}</b></span>
+      <span>Cost: <b>{sourceStatusLabel(viewCost.sourceStatus?.cost || (viewCost.stale?'cached':'unknown'))}</b></span>
+      <span>Daily trend: <b>{sourceStatusLabel(viewCost.sourceStatus?.daily||'unknown')}</b></span>
+      <span>Distributions: <b>{sourceStatusLabel(viewCost.sourceStatus?.distributions||'unknown')}</b></span>
+      <span>LLM billing: <b>{sourceStatusLabel(viewCost.sourceStatus?.llmBilling||'unknown')}</b></span>
+      <span>LLM telemetry: <b>{sourceStatusLabel(viewCost.sourceStatus?.llmTelemetry||'unknown')}</b></span>
     </div>
     {(waitingForInitialData || viewCost.partial || viewCost.stale || costError) && (() => {
       const warnings = viewCost.warnings || [];
@@ -358,19 +360,19 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
       const delayedSources = ['daily', 'distributions', 'llmBilling', 'llmTelemetry']
         .filter(source => viewCost.sourceStatus?.[source] && viewCost.sourceStatus[source] !== 'live');
       const primary = waitingForInitialData
-        ? 'Requesting current Azure data. A saved snapshot is displayed only if it was captured within the last 20 minutes.'
+        ? 'Requesting Azure Cost Management data. A report collected within the last 20 minutes is shown while the latest request completes.'
         : viewCost.costDetailsPending
-        ? `Azure Cost Details report is still processing; it will be checked again in about ${retryDelayLabel(viewCost.retryAfterSeconds)}. ${costDataAvailable ? `Showing cached data captured at ${capturedAt || 'an unknown time'} (${snapshotAge}).` : 'No validated cost snapshot is available yet.'}`
+        ? `Azure Cost Details report is still processing; it will be checked again in about ${retryDelayLabel(viewCost.retryAfterSeconds)}. ${costDataAvailable ? `Showing the report collected at ${capturedAt || 'an unknown time'} (${snapshotAge}).` : 'No validated Azure cost report is available yet.'}`
         : viewCost.stale
-        ? `Showing cached Azure data captured at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}). Cached data is limited to 20 minutes; refresh retries automatically.`
+        ? `Showing the ${viewCost.costQuerySource === 'cost-details-report' ? 'Azure Cost Details report' : 'Azure Cost Management result'} collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}). The report age limit is 20 minutes; refresh retries automatically.`
         : costError && costDataAvailable
-        ? `The latest refresh failed; showing cached Azure data captured at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}). Cached data is limited to 20 minutes.`
+        ? `The latest refresh failed; showing the Azure cost result collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}). The report age limit is 20 minutes.`
         : viewCost.partial && costDataAvailable && viewCost.sourceStatus?.cost === 'live'
-        ? `Azure ActualCost captured at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}).${delayedSources.length ? ` Supporting sources are still refreshing: ${delayedSources.join(', ')}.` : ''}`
+        ? `Azure ActualCost collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}).${delayedSources.length ? ` Supporting sources are still refreshing: ${delayedSources.join(', ')}.` : ''}`
         : throttled
         ? (costDataAvailable
-          ? `Azure throttled the latest refresh; showing cached data captured at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}). The cache limit is 20 minutes; next retry in about ${retryDelayLabel(viewCost.retryAfterSeconds)}.`
-          : `Azure Cost Management throttled the request. Retrying automatically; no cached cost snapshot is available yet.`)
+          ? `Azure throttled the latest refresh; showing the cost result collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}). The 20-minute report age limit applies; next retry in about ${retryDelayLabel(viewCost.retryAfterSeconds)}.`
+          : `Azure Cost Management throttled the request. Retrying automatically; no Azure cost report is available yet.`)
         : (!costDataAvailable
           ? `No validated Azure cost snapshot is available yet. The dashboard is retrying automatically; no placeholder cost is shown. ${costError || warnings[0] || ''}`
           : (costError || warnings[0] || 'Some Azure data is temporarily unavailable.'));

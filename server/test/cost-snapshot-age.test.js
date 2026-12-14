@@ -21,6 +21,7 @@ test('valid Azure cost snapshots are usable only within the last 20 minutes', ()
   const snapshot = {
     configured: true,
     costAvailable: true,
+    costQuerySource: 'cost-details-report',
     asOf: new Date(now - 20 * 60 * 1000).toISOString(),
     totalCost: 0,
     dailyCost: [{ amount: 0 }],
