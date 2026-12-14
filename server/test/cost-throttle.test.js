@@ -44,6 +44,7 @@ test('a local throttle cooldown uses the Cost Details fallback instead of return
     isCostThrottleError: error => Number(error?.status) === 429,
     cleanAzureError: () => 'The request was skipped during the server-side throttle cooldown.',
     throttleRemainingMs: () => 117000,
+    defaultMonthlyCostTrendPeriod: () => ({ startDate: '2026-07-01', endDate: '2026-12-14' }),
     tryCostDetailsReportFallback: async () => {
       fallbackCalls += 1;
       return {

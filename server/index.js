@@ -1185,14 +1185,6 @@ app.get('/api/admin/cost', requireEntraAuth, async (req, res) => {
     res.status(500).json({ configured: true, error: error.message });
   }
 });
-app.get('/api/admin/cost/monthly-trend', requireEntraAuth, async (req, res) => {
-  try {
-    res.json(await costMetrics.getMonthlyCostTrend(useCases));
-  } catch (error) {
-    res.status(500).json({ configured: true, error: error.message });
-  }
-});
-
 adminHealth.startMonitoring(useCases);
 
 const clientBuildPath = path.join(__dirname, '../client/dist');
