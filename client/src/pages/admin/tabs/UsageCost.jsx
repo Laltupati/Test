@@ -115,13 +115,16 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
   }, [cost?.period?.startDate, cost?.period?.endDate]);
 
   useEffect(() => {
-    if (!cost?.costDetailsPending || costLoading) return undefined;
-    const delay = Math.min(60000, Math.max(5000, Number(cost.retryAfterSeconds || 15) * 1000));
+    if (!(cost?.costDetailsPending || cost?.stale || cost?.costAvailable === false || costError) || costLoading) return undefined;
+    const requestedDelay = Number(cost.retryAfterSeconds || (cost.costDetailsPending ? 15 : 120)) * 1000;
+    const delay = cost.costDetailsPending
+      ? Math.min(60000, Math.max(5000, requestedDelay))
+      : Math.min(5 * 60 * 1000, Math.max(30000, requestedDelay));
     const timer = window.setTimeout(() => {
       reloadCost?.({ startDate: cost.period?.startDate || startDate, endDate: cost.period?.endDate || endDate, force: false });
     }, delay);
     return () => window.clearTimeout(timer);
-  }, [cost?.costDetailsPending, cost?.retryAfterSeconds, cost?.period?.startDate, cost?.period?.endDate, costLoading, reloadCost, startDate, endDate]);
+  }, [cost?.costDetailsPending, cost?.stale, cost?.costAvailable, cost?.retryAfterSeconds, cost?.period?.startDate, cost?.period?.endDate, costError, costLoading, reloadCost, startDate, endDate]);
 
   const refresh = (force=true) => reloadCost?.({ startDate, endDate, force });
   const apply = () => {
@@ -325,7 +328,12 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
       </div>
     </div>
 
-    <div className="uc2-meta-row"><span className={`uc2-live ${waitingForInitialData || !costDataAvailable?'partial':viewCost.stale?'stale':''}`}><i />{waitingForInitialData?'LOADING AZURE DATA':!costDataAvailable?'COST DATA DEFERRED':viewCost.stale?'CACHED AZURE COST':'LIVE AZURE COST'}</span><span>Selected period: <b>{viewCost.period?.startDate || startDate} → {viewCost.period?.endDate || endDate}</b></span><span>Updated: <b>{viewCost.asOf?new Date(viewCost.asOf).toLocaleString():'—'}</b></span><span>Source: <b>{viewCost.costQuerySource==='cost-details-report'?'Azure Cost Details ActualCost + Azure Monitor':'Azure Cost Management ActualCost + Azure Monitor'}</b></span></div>
+    <div className="uc2-meta-row"><span className={`uc2-live ${waitingForInitialData || !costDataAvailable?'partial':viewCost.stale || costError?'stale':''}`}><i />{waitingForInitialData?'LOADING AZURE DATA':!costDataAvailable?'LIVE CAPTURE IN PROGRESS':viewCost.stale || costError?'LIVE CAPTURE IN PROGRESS':viewCost.costQuerySource==='cost-details-report'?'AZURE COST REPORT':'LIVE AZURE COST'}</span><span>Selected period: <b>{viewCost.period?.startDate || startDate} → {viewCost.period?.endDate || endDate}</b></span><span>Updated: <b>{viewCost.asOf?new Date(viewCost.asOf).toLocaleString():'—'}</b></span><span>Source: <b>{viewCost.costQuerySource==='cost-details-report'?'Azure Cost Details ActualCost + Azure Monitor':'Azure Cost Management ActualCost + Azure Monitor'}</b></span></div>
+    {costDataAvailable && viewCost.costQuerySource === 'cost-details-report' && (
+      <div className="uc2-warning uc2-warning-compact">
+        <b>Azure Cost Details report:</b> This is Azure-sourced ActualCost, not an estimate. Cost data can update at a different time from Cost Analysis; compare the same subscription/scope, dates, currency and cost type. The dashboard does not add adjustments to force totals to match.
+      </div>
+    )}
     <div className="uc2-meta-row uc2-source-status">
       <span>Cost: <b>{String(viewCost.sourceStatus?.cost || (viewCost.stale?'cached':'unknown')).toUpperCase()}</b></span>
       <span>Daily trend: <b>{String(viewCost.sourceStatus?.daily||'unknown').toUpperCase()}</b></span>
@@ -336,15 +344,22 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
     {(waitingForInitialData || viewCost.partial || viewCost.stale || costError) && (() => {
       const warnings = viewCost.warnings || [];
       const throttled = !!viewCost.throttled || warnings.some(w => /throttl|429|deferred/i.test(String(w)));
+      const capturedAt = viewCost.asOf ? new Date(viewCost.asOf).toLocaleString() : null;
       const primary = waitingForInitialData
-        ? 'Loading the Azure resource inventory and monitoring metrics. Cost Management can take longer; this dashboard will fill in as live data arrives.'
+        ? 'Live capture in progress. Azure Cost Management can take longer; the latest validated snapshot will be displayed if it is no more than 1 hour old.'
         : viewCost.costDetailsPending
-        ? `Azure Cost Management is throttled. The server is generating or waiting for the Azure Cost Details report and will check again in about ${retryDelayLabel(viewCost.retryAfterSeconds)}; no manual refresh is needed.`
+        ? `Live capture in progress. Azure is generating or waiting for the Cost Details report and will check again in about ${retryDelayLabel(viewCost.retryAfterSeconds)}. ${costDataAvailable ? `Displaying the latest validated snapshot captured ${capturedAt || 'within the last hour'}.` : 'No validated cost snapshot is available yet.'}`
+        : viewCost.stale
+        ? `Live capture in progress. Displaying the latest validated Azure snapshot${capturedAt ? ` captured ${capturedAt}` : ''}; snapshots older than 1 hour are not displayed. The dashboard will refresh automatically.`
+        : costError && costDataAvailable
+        ? `Live capture in progress. The latest refresh failed; displaying the most recent validated Azure snapshot${capturedAt ? ` captured ${capturedAt}` : ''}. Snapshots older than 1 hour are not displayed.`
         : throttled
         ? (costDataAvailable
-          ? `Azure Cost Management refresh is deferred. Showing the latest successful cost snapshot${viewCost.retryAfterSeconds ? `; next server retry in about ${retryDelayLabel(viewCost.retryAfterSeconds)}.` : '.'}`
-          : `Azure Cost Management is temporarily throttled. The server will use the Cost Details report fallback; resource inventory and Azure Monitor token telemetry can still be current.`)
-        : (costError || warnings[0] || 'Some Azure data is temporarily unavailable.');
+          ? `Live capture in progress. Showing the latest validated Azure snapshot${capturedAt ? ` captured ${capturedAt}` : ''}; snapshots older than 1 hour are not displayed.`
+          : `Live capture in progress. Azure Cost Management is temporarily throttled; cost values will appear after a valid Azure response.`)
+        : (!costDataAvailable
+          ? `Live capture in progress. No validated Azure cost snapshot is available yet. The dashboard is retrying automatically; no placeholder cost is shown. ${costError || warnings[0] || ''}`
+          : (costError || warnings[0] || 'Some Azure data is temporarily unavailable.'));
       const nonThrottleWarnings = warnings.filter(w => !/throttl|429|deferred/i.test(String(w)));
       return <div className={`uc2-warning ${throttled?'uc2-warning-compact':''}`}><b>{waitingForInitialData?'Loading Azure data:':throttled?'Azure cost data status:':'Data quality notice:'}</b> {primary}{nonThrottleWarnings.length>0 && <details><summary>Other details</summary><ul>{nonThrottleWarnings.slice(0,6).map((w,i)=><li key={i}>{w}</li>)}</ul></details>}</div>;
     })()}
@@ -353,9 +368,9 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
 
     {dashboard==='resource' ? <>
       <div className="uc2-filterbar"><select value={groupFilter} onChange={e=>setGroupFilter(e.target.value)}><option value="all">All resource groups</option>{groups.map(g=><option key={g.name} value={g.name}>{g.name}</option>)}</select><select value={serviceFilter} onChange={e=>setServiceFilter(e.target.value)}><option value="all">All services</option>{serviceNames.map(s=><option key={s}>{s}</option>)}</select><select value={regionFilter} onChange={e=>setRegionFilter(e.target.value)}><option value="all">All regions</option>{regionNames.map(r=><option key={r}>{r}</option>)}</select><input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search resources…" /></div>
-      <div className="uc2-kpis"><Stat label="Actual Azure Cost" value={costDataAvailable?money(filteredTotal,currency):'—'} sub={costDataAvailable?`${viewCost.period?.days||0} day selected period`:waitingForInitialData?'Waiting for Azure Cost Management':'Cost temporarily unavailable'} tone="cyan"/><Stat label="Resource-attributed Cost" value={costDataAvailable?money(hasDashboardFilter?filteredTotal:viewCost.resourceAttributedCost,currency):'—'} sub={costDataAvailable?'Cost tied to ResourceId':waitingForInitialData?'Waiting for resource costs':'Cost temporarily unavailable'}/><Stat label="Total Resources" value={waitingForInitialData?'—':compact(hasDashboardFilter?filteredResources.length:viewCost.resourceCount)} sub={waitingForInitialData?'Loading ARM inventory':'ARM resource inventory'} tone="blue"/><Stat label="Resource Groups" value={waitingForInitialData?'—':compact(hasDashboardFilter?new Set(filteredResources.map(r=>String(r.resourceGroup||'').toLowerCase()).filter(Boolean)).size:viewCost.resourceGroupCount)} sub={waitingForInitialData?'Loading resource groups':hasDashboardFilter?"Filtered resource groups":(viewCost.allSubscriptionResourceGroups ? "All subscription resource groups" : "Configured cost scopes")} tone="green"/><Stat label="Azure Services" value={waitingForInitialData?'—':compact(hasDashboardFilter?new Set(filteredResources.map(r=>r.serviceName||r.type).filter(Boolean)):serviceCount)} sub={waitingForInitialData?'Loading ARM inventory':'Services in ARM inventory'} tone="purple"/></div>
+      <div className="uc2-kpis"><Stat label="Actual Azure Cost" value={costDataAvailable?money(filteredTotal,currency):'—'} sub={costDataAvailable?`${viewCost.period?.days||0} day selected period`:waitingForInitialData?'Waiting for Azure Cost Management':'Live capture in progress'} tone="cyan"/><Stat label="Resource-attributed Cost" value={costDataAvailable?money(hasDashboardFilter?filteredTotal:viewCost.resourceAttributedCost,currency):'—'} sub={costDataAvailable?'Cost tied to ResourceId':waitingForInitialData?'Waiting for resource costs':'Live capture in progress'}/><Stat label="Total Resources" value={waitingForInitialData?'—':compact(hasDashboardFilter?filteredResources.length:viewCost.resourceCount)} sub={waitingForInitialData?'Loading ARM inventory':'ARM resource inventory'} tone="blue"/><Stat label="Resource Groups" value={waitingForInitialData?'—':compact(hasDashboardFilter?new Set(filteredResources.map(r=>String(r.resourceGroup||'').toLowerCase()).filter(Boolean)).size:viewCost.resourceGroupCount)} sub={waitingForInitialData?'Loading resource groups':hasDashboardFilter?"Filtered resource groups":(viewCost.allSubscriptionResourceGroups ? "All subscription resource groups" : "Configured cost scopes")} tone="green"/><Stat label="Azure Services" value={waitingForInitialData?'—':compact(hasDashboardFilter?new Set(filteredResources.map(r=>r.serviceName||r.type).filter(Boolean)):serviceCount)} sub={waitingForInitialData?'Loading ARM inventory':'ARM resource inventory'} tone="purple"/></div>
       <div className="uc2-grid resource-grid">
-        <Panel title="Daily Azure Cost Trend" subtitle="ActualCost from Azure Cost Management" className="span-2">{costDataAvailable?<LineChart rows={filteredDaily} series={[{key:'amount',label:'Actual cost'}]} currency={currency}/>:<Empty>{waitingForInitialData?'Waiting for Azure Cost Management…':'Azure Cost Management is temporarily unavailable. No zero-cost assumption is being made.'}</Empty>}</Panel>
+        <Panel title="Daily Azure Cost Trend" subtitle="ActualCost from Azure Cost Management" className="span-2">{costDataAvailable?<LineChart rows={filteredDaily} series={[{key:'amount',label:'Actual cost'}]} currency={currency}/>:<Empty>{waitingForInitialData?'Live capture in progress…':'Live capture in progress. Cost values will appear after Azure returns valid data.'}</Empty>}</Panel>
         <Panel title="Cost by Service" subtitle="Resource-attributed spend">{costDataAvailable?<Donut rows={filteredServices} total={filteredTotal} currency={currency}/>:<Empty>{waitingForInitialData?'Waiting for Azure Cost Management…':'Cost distribution will appear after the next successful Azure Cost refresh.'}</Empty>}</Panel>
         <Panel title="Cost by Resource Group" subtitle={viewCost.allSubscriptionResourceGroups ? "Actual cost across all subscription resource groups" : "Actual cost grouped by configured resource groups"} className="span-2">{costDataAvailable?<HorizontalBars rows={filteredGroups} currency={currency} maxRows={filteredGroups.length} scrollable/>:<Empty>{waitingForInitialData?'Waiting for Azure Cost Management…':'Resource groups are discovered, but cost values are awaiting Azure Cost Management.'}</Empty>}</Panel>
         <Panel title="Cost by Region" subtitle="Resource-attributed geographic distribution">{costDataAvailable?<Donut rows={filteredRegions} total={filteredTotal} currency={currency} centerLabel="Attributed"/>:<Empty>{waitingForInitialData?'Waiting for Azure Cost Management…':'Region cost distribution is temporarily unavailable.'}</Empty>}</Panel>

@@ -13,9 +13,12 @@ import Deployment from './admin/tabs/Deployment';
 import '../assets/css/admin-dashboard.css';
 
 const POLL_MS = 20000;
+const MAX_COST_SNAPSHOT_AGE_MS = 60 * 60 * 1000;
 
 const hasUsableCostSnapshot = (data) => {
   if (!data || data.configured === false || data.costAvailable === false) return false;
+  const capturedAt = Date.parse(data.asOf || '');
+  if (!Number.isFinite(capturedAt) || Date.now() - capturedAt < 0 || Date.now() - capturedAt > MAX_COST_SNAPSHOT_AGE_MS) return false;
   if (data.costAvailable === true && data.totalCost != null && Number.isFinite(Number(data.totalCost))) return true;
   const hasDaily = Array.isArray(data.dailyCost) && data.dailyCost.length > 0;
   const hasNonZeroResource = Array.isArray(data.resources) && data.resources.some((r) => r?.cost != null && Math.abs(Number(r.cost || 0)) > 0);

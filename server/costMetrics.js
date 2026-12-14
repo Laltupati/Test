@@ -29,6 +29,7 @@ const LEGACY_RESOURCE_GROUP = process.env.AZURE_COST_RESOURCE_GROUP;
 const BUDGET_NAME = process.env.AZURE_BUDGET_NAME;
 const BUDGET_OVERRIDE = Number(process.env.AZURE_COST_MONTHLY_BUDGET || 0) || null;
 const CACHE_TTL_MS = Number(process.env.AZURE_COST_CACHE_TTL_MS || 5 * 60 * 1000);
+const MAX_STALE_COST_AGE_MS = 60 * 60 * 1000;
 const COST_RETRY_ATTEMPTS = Math.max(1, Number(process.env.AZURE_COST_RETRY_ATTEMPTS || 2));
 const COST_RETRY_BASE_MS = Math.max(500, Number(process.env.AZURE_COST_RETRY_BASE_MS || 3000));
 const COST_THROTTLE_COOLDOWN_MS = Math.max(5 * 60 * 1000, Number(process.env.AZURE_COST_THROTTLE_COOLDOWN_MS || 10 * 60 * 1000));
@@ -57,8 +58,10 @@ function effectiveCacheTtlMs(data) {
   return data?.partial || data?.stale ? partialTtl : CACHE_TTL_MS;
 }
 
-function hasUsableCostSnapshot(data) {
+function hasUsableCostSnapshot(data, now = Date.now()) {
   if (!data || data.configured === false || data.costAvailable === false) return false;
+  const capturedAt = Date.parse(data.asOf || '');
+  if (!Number.isFinite(capturedAt) || now - capturedAt < 0 || now - capturedAt > MAX_STALE_COST_AGE_MS) return false;
   const hasTotal = data.totalCost != null && Number.isFinite(Number(data.totalCost));
   const hasDaily = Array.isArray(data.dailyCost) && data.dailyCost.length > 0;
   const hasService = Array.isArray(data.byService) && data.byService.length > 0;
@@ -183,8 +186,16 @@ function firstField(obj, names) {
 }
 
 function parseCostNumber(value) {
-  const n = Number(String(value ?? '').replace(/,/g, '').trim());
-  return Number.isFinite(n) ? n : 0;
+  const raw = String(value ?? '').replace(/,/g, '').trim();
+  if (!raw) return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+function requiredCostNumber(value, source) {
+  const amount = parseCostNumber(value);
+  if (amount == null) throw new Error(`${source} returned a row without a valid ActualCost amount.`);
+  return amount;
 }
 
 function normalizeCostDate(value) {
@@ -204,10 +215,11 @@ function normalizeCostDetailsRows(csvRows, resourceGroups, allSubscriptionResour
   return (csvRows || []).map(r => {
     const resourceId = firstField(r, ['ResourceId', 'InstanceId', 'InstanceName']);
     const resourceGroup = firstField(r, ['ResourceGroup', 'ResourceGroupName', 'resourceGroupName']) || rgNameFromResourceId(resourceId);
-    const billingCost = parseCostNumber(firstField(r, ['CostInBillingCurrency', 'PreTaxCost', 'Cost', 'costInBillingCurrency']));
+    const billingCostRaw = firstField(r, ['CostInBillingCurrency', 'PreTaxCost', 'Cost', 'costInBillingCurrency']);
     const costUsdRaw = firstField(r, ['CostInUSD', 'costInUsd', 'CostUSD']);
-    const currency = firstField(r, ['BillingCurrency', 'BillingCurrencyCode', 'Currency', 'billingCurrency']) || (costUsdRaw != null ? 'USD' : 'USD');
-    const amount = Number.isFinite(billingCost) ? billingCost : 0;
+    const currency = firstField(r, ['BillingCurrency', 'BillingCurrencyCode', 'Currency', 'billingCurrency']) || 'USD';
+    const amountRaw = billingCostRaw ?? (String(currency).toUpperCase() === 'USD' ? costUsdRaw : null);
+    const amount = requiredCostNumber(amountRaw, 'Azure Cost Details report');
     return {
       date: normalizeCostDate(firstField(r, ['Date', 'UsageDateTime', 'UsageDate'])),
       resourceGroup,
@@ -798,7 +810,7 @@ async function querySubscriptionCostSnapshot(resourceGroups, period, allSubscrip
   for (const r of rows) {
     const resourceId = r[idx('ResourceId')] || null;
     const rg = r[idx('ResourceGroupName')] || rgNameFromResourceId(resourceId);
-    const amount = Number(r[costIdx] || 0);
+    const amount = requiredCostNumber(r[costIdx], 'Azure Cost Management');
     currency = currencyIdx >= 0 ? (r[currencyIdx] || currency) : currency;
     if (!rg || (!allSubscriptionResourceGroups && !wanted.has(rgKey(rg)))) continue;
 
@@ -852,7 +864,7 @@ async function querySubscriptionDailySnapshot(resourceGroups, period, allSubscri
   return rows.map(r => ({
     date: dateColumn ? normalizeCostDate(r[idx(dateColumn)]) : '',
     resourceGroup: r[idx('ResourceGroupName')] || 'Unassigned',
-    amount: round2(r[costIdx]),
+    amount: round2(requiredCostNumber(r[costIdx], 'Azure Cost Management')),
     currency: currencyIdx >= 0 ? (r[currencyIdx] || 'USD') : 'USD',
   })).filter(x => x.date && (allSubscriptionResourceGroups || wanted.has(rgKey(x.resourceGroup))));
 }
@@ -955,6 +967,7 @@ function parseCostRows(json) {
   const idx = name => columns.indexOf(name);
   const rows = json.properties?.rows || [];
   const costIdx = idx('PreTaxCost') >= 0 ? idx('PreTaxCost') : idx('Cost');
+  if (costIdx < 0) throw new Error('Azure Cost Management response did not include a PreTaxCost or Cost column.');
   const currencyIdx = idx('Currency');
   return { columns, idx, rows, costIdx, currencyIdx };
 }
@@ -980,7 +993,7 @@ async function queryCostByResource(resourceGroup, period) {
     serviceName: r[idx('ServiceName')] || 'Unknown',
     resourceType: 'Unknown',
     meter: null,
-    amount: round2(r[costIdx]),
+    amount: round2(requiredCostNumber(r[costIdx], 'Azure Cost Management')),
     currency: r[currencyIdx] || 'USD',
   }));
   return {
@@ -1007,7 +1020,7 @@ async function queryDailyCost(resourceGroup, period) {
   return rows.map(r => ({
     date: dateColumn ? normalizeCostDate(r[idx(dateColumn)]) : '',
     resourceGroup,
-    amount: round2(r[costIdx]),
+    amount: round2(requiredCostNumber(r[costIdx], 'Azure Cost Management')),
     currency: currencyIdx >= 0 ? r[currencyIdx] : 'USD',
   })).filter(x => x.date);
 }
@@ -1053,7 +1066,7 @@ async function querySubscriptionLlmMeterCost(resourceGroups, period, allSubscrip
       // Keep Azure's full precision here. Rounding every meter row before
       // aggregation creates cumulative drift versus Cost Analysis. Round only
       // when presenting the final aggregate.
-      amount: Number(r[costIdx] || 0),
+      amount: requiredCostNumber(r[costIdx], 'Azure Cost Management'),
       currency: currencyIdx >= 0 ? r[currencyIdx] : 'USD',
     };
   }).filter(x => x.date);
@@ -1392,12 +1405,13 @@ async function getCostIntelligence(useCases = [], options = {}) {
   const key = cacheKey(period, resourceGroups);
   const cached = cache.get(key);
   const effectiveCacheTtl = effectiveCacheTtlMs(cached?.data);
-  if (!options.force && cached?.data && Date.now() - cached.at < effectiveCacheTtl) return cached.data;
+  if (!options.force && cached?.data && Date.now() - cached.at < effectiveCacheTtl && (!cached.data.stale || hasUsableCostSnapshot(cached.data))) return cached.data;
 
   // A manual Refresh must not hammer an already-throttled Cost Management API.
   // Prefer the last good snapshot until the cooldown expires, even when force=1.
   if (throttleRemainingMs() > 0) {
-    const prior = lastSuccessful.get(key) || (hasUsableCostSnapshot(cached?.data) ? cached.data : null);
+    const storedPrior = lastSuccessful.get(key);
+    const prior = hasUsableCostSnapshot(storedPrior) ? storedPrior : (hasUsableCostSnapshot(cached?.data) ? cached.data : null);
     if (prior) return {
       ...prior,
       costAvailable: true,
@@ -1825,7 +1839,8 @@ async function getCostIntelligence(useCases = [], options = {}) {
     // caused LIVE/PARTIAL/CACHED to oscillate on each refresh. Keep the last
     // complete resource snapshot until a new complete one is available, while
     // still carrying forward fresh Azure Monitor LLM telemetry.
-    const priorComplete = lastSuccessful.get(key);
+    const storedPriorComplete = lastSuccessful.get(key);
+    const priorComplete = hasUsableCostSnapshot(storedPriorComplete) ? storedPriorComplete : null;
     const currentCoreComplete = result.costAvailable && result.totalCost != null && result.dailyCost?.length && result.byService?.length && result.byRegion?.length;
     if (!currentCoreComplete && priorComplete) {
       const stable = {
@@ -1851,7 +1866,8 @@ async function getCostIntelligence(useCases = [], options = {}) {
     }
     return result;
   } catch (err) {
-    const prior = lastSuccessful.get(key);
+    const storedPrior = lastSuccessful.get(key);
+    const prior = hasUsableCostSnapshot(storedPrior) ? storedPrior : null;
     if (prior) {
       const staleResult = {
         ...prior, stale: true, partial: true, lastAttemptAt: new Date().toISOString(),
