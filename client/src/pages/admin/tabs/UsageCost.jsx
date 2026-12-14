@@ -242,6 +242,9 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
     : !costDataAvailable
       ? costThrottled ? 'AZURE COST QUERY THROTTLED' : 'AWAITING VALID COST DATA'
       : `${costSourceLabel} · COLLECTED ${snapshotAge || 'just now'}`;
+  const sourceStatusLabel = status => status === 'cached'
+    ? `COLLECTED ${snapshotAge || 'EARLIER'}`
+    : String(status || 'unknown').toUpperCase();
   const groups = (cost?.byResourceGroup?.length ? cost.byResourceGroup : (cost?.resourceGroups || []).map(name => ({ name, amount: null })));
   const services = cost?.byService || [];
   const regions = cost?.byRegion || [];
@@ -431,6 +434,13 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
         <b>Azure Cost Details report:</b> This is Azure-sourced ActualCost, not an estimate. Cost data can update at a different time from Cost Analysis; compare the same subscription/scope, dates, currency and cost type. The dashboard does not add adjustments to force totals to match.
       </div>
     )}
+    <div className="uc2-meta-row uc2-source-status">
+      <span>Cost: <b>{sourceStatusLabel(viewCost.sourceStatus?.cost || (viewCost.stale ? 'cached' : 'unknown'))}</b></span>
+      <span>Monthly trend: <b>{sourceStatusLabel(viewCost.sourceStatus?.daily || 'unknown')}</b></span>
+      <span>Distributions: <b>{sourceStatusLabel(viewCost.sourceStatus?.distributions || 'unknown')}</b></span>
+      <span>LLM billing: <b>{sourceStatusLabel(viewCost.sourceStatus?.llmBilling || 'unknown')}</b></span>
+      <span>LLM telemetry: <b>{sourceStatusLabel(viewCost.sourceStatus?.llmTelemetry || 'unknown')}</b></span>
+    </div>
     {(waitingForInitialData || viewCost.costRefreshPending || viewCost.costAvailable === false || viewCost.partial || viewCost.stale || costError) && (() => {
       const warnings = viewCost.warnings || [];
       const throttled = costThrottled;
