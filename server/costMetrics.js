@@ -29,7 +29,7 @@ const LEGACY_RESOURCE_GROUP = process.env.AZURE_COST_RESOURCE_GROUP;
 const BUDGET_NAME = process.env.AZURE_BUDGET_NAME;
 const BUDGET_OVERRIDE = Number(process.env.AZURE_COST_MONTHLY_BUDGET || 0) || null;
 const CACHE_TTL_MS = Number(process.env.AZURE_COST_CACHE_TTL_MS || 5 * 60 * 1000);
-const MAX_STALE_COST_AGE_MS = 60 * 60 * 1000;
+const MAX_STALE_COST_AGE_MS = 20 * 60 * 1000;
 const COST_RETRY_ATTEMPTS = Math.max(1, Number(process.env.AZURE_COST_RETRY_ATTEMPTS || 2));
 const COST_RETRY_BASE_MS = Math.max(500, Number(process.env.AZURE_COST_RETRY_BASE_MS || 3000));
 const COST_THROTTLE_COOLDOWN_MS = Math.max(5 * 60 * 1000, Number(process.env.AZURE_COST_THROTTLE_COOLDOWN_MS || 10 * 60 * 1000));
@@ -46,6 +46,7 @@ const INCLUDE_ALL_RESOURCE_GROUPS = String(process.env.AZURE_COST_INCLUDE_ALL_RE
 
 const cache = new Map();
 const lastSuccessful = new Map();
+const backgroundCostRefreshes = new Map();
 let costThrottleUntil = 0;
 const costDetailsJobs = new Map();
 
@@ -69,6 +70,30 @@ function hasUsableCostSnapshot(data, now = Date.now()) {
   // Persistent cache is used as the stable dashboard fallback, so only accept
   // snapshots that can render the complete resource-cost dashboard.
   return hasTotal && hasDaily && hasService && hasRegion;
+}
+
+function scheduleBackgroundCostRefresh(key, useCases, options) {
+  if (backgroundCostRefreshes.has(key)) return;
+  const refresh = Promise.resolve()
+    .then(() => getCostIntelligence(useCases, { ...options, force: true, _backgroundRefresh: true }))
+    .catch(err => console.warn('[cost] Background refresh failed:', err.message))
+    .finally(() => backgroundCostRefreshes.delete(key));
+  backgroundCostRefreshes.set(key, refresh);
+}
+
+function staleCostSnapshot(data) {
+  const retryAfterSeconds = throttleRemainingMs()
+    ? Math.ceil(throttleRemainingMs() / 1000)
+    : 2;
+  return {
+    ...data,
+    stale: true,
+    partial: true,
+    retryAfterSeconds,
+    lastAttemptAt: new Date().toISOString(),
+    sourceStatus: { ...(data.sourceStatus || {}), cost: 'cached', daily: 'cached', distributions: 'cached' },
+    warnings: [...new Set([...(data.warnings || []), 'Live capture is in progress; displaying the latest validated Azure snapshot.'])],
+  };
 }
 
 function loadPersistentCostCache() {
@@ -1405,7 +1430,15 @@ async function getCostIntelligence(useCases = [], options = {}) {
   const key = cacheKey(period, resourceGroups);
   const cached = cache.get(key);
   const effectiveCacheTtl = effectiveCacheTtlMs(cached?.data);
-  if (!options.force && cached?.data && Date.now() - cached.at < effectiveCacheTtl && (!cached.data.stale || hasUsableCostSnapshot(cached.data))) return cached.data;
+  if (!options._backgroundRefresh && hasUsableCostSnapshot(cached?.data)) {
+    const snapshotAgeMs = Date.now() - Date.parse(cached.data.asOf);
+    if (!options.force && !cached.data.stale && snapshotAgeMs < 15 * 1000) return cached.data;
+    const snapshot = staleCostSnapshot(cached.data);
+    cache.set(key, { at: Date.now(), data: snapshot });
+    scheduleBackgroundCostRefresh(key, useCases, options);
+    return snapshot;
+  }
+  if (!options._backgroundRefresh && cached?.data && !cached.data.stale && Date.now() - cached.at < effectiveCacheTtl) return cached.data;
 
   // A manual Refresh must not hammer an already-throttled Cost Management API.
   // Prefer the last good snapshot until the cooldown expires, even when force=1.

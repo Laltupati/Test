@@ -13,7 +13,7 @@ import Deployment from './admin/tabs/Deployment';
 import '../assets/css/admin-dashboard.css';
 
 const POLL_MS = 20000;
-const MAX_COST_SNAPSHOT_AGE_MS = 60 * 60 * 1000;
+const MAX_COST_SNAPSHOT_AGE_MS = 20 * 60 * 1000;
 
 const hasUsableCostSnapshot = (data) => {
   if (!data || data.configured === false || data.costAvailable === false) return false;
@@ -51,7 +51,15 @@ const AdminUseCase2 = () => {
       const cached = window.sessionStorage.getItem('genai-admin-cost-snapshot');
       if (!cached) return null;
       const parsed = JSON.parse(cached);
-      if (hasUsableCostSnapshot(parsed)) return parsed;
+      if (hasUsableCostSnapshot(parsed)) {
+        return {
+          ...parsed,
+          stale: true,
+          partial: true,
+          lastAttemptAt: new Date().toISOString(),
+          sourceStatus: { ...(parsed.sourceStatus || {}), cost: 'cached', daily: 'cached', distributions: 'cached' },
+        };
+      }
       window.sessionStorage.removeItem('genai-admin-cost-snapshot');
       return null;
     } catch { return null; }
@@ -217,11 +225,12 @@ const AdminUseCase2 = () => {
       loadConfig();
     }, 150);
 
-    // Cost data is intentionally NOT prefetched here. Azure Cost Management is
-    // heavily rate limited and the data is not real-time. Query it only when an
-    // operator opens Usage & Cost or explicitly applies a date range / refreshes.
-    // This prevents every Admin page visit and every connected browser session
-    // from consuming Cost Management quota in the background.
+    // Warm the default cost period after the Admin shell is visible so the
+    // Usage & Cost tab can show a cached snapshot while Azure refreshes.
+    const costWarmupTimer = setTimeout(() => {
+      if (!cancelled) loadCost();
+    }, 0);
+
     pollRef.current = setInterval(() => {
       loadHealth();
       loadIncidents();
@@ -230,6 +239,7 @@ const AdminUseCase2 = () => {
     return () => {
       cancelled = true;
       clearTimeout(secondaryTimer);
+      clearTimeout(costWarmupTimer);
       clearInterval(pollRef.current);
     };
   }, [loadHealth, loadIncidents, loadConfig, loadCost, isAuthenticated]);

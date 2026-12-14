@@ -6,14 +6,14 @@ const vm = require('node:vm');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'costMetrics.js'), 'utf8');
 
-test('only complete Azure cost snapshots captured within the last hour are usable', () => {
+test('only complete Azure cost snapshots captured within the last 20 minutes are usable', () => {
   const start = source.indexOf('const MAX_STALE_COST_AGE_MS');
   const end = source.indexOf('\nfunction loadPersistentCostCache(', start);
   assert.ok(start >= 0 && end > start);
 
-  const sandbox = { process: { env: {} } };
+  const sandbox = { process: { env: {} }, throttleRemainingMs: () => 0 };
   vm.runInNewContext(
-    `${source.slice(start, end)}\nthis.isUsable = hasUsableCostSnapshot;`,
+    `${source.slice(start, end)}\nthis.isUsable = hasUsableCostSnapshot;\nthis.markStale = staleCostSnapshot;`,
     sandbox,
   );
 
@@ -21,7 +21,7 @@ test('only complete Azure cost snapshots captured within the last hour are usabl
   const snapshot = {
     configured: true,
     costAvailable: true,
-    asOf: new Date(now - 60 * 60 * 1000).toISOString(),
+    asOf: new Date(now - 20 * 60 * 1000).toISOString(),
     totalCost: 0,
     dailyCost: [{ amount: 0 }],
     byService: [{ amount: 0 }],
@@ -29,6 +29,10 @@ test('only complete Azure cost snapshots captured within the last hour are usabl
   };
 
   assert.equal(sandbox.isUsable(snapshot, now), true);
-  assert.equal(sandbox.isUsable({ ...snapshot, asOf: new Date(now - 60 * 60 * 1000 - 1).toISOString() }, now), false);
+  assert.equal(sandbox.isUsable({ ...snapshot, asOf: new Date(now - 20 * 60 * 1000 - 1).toISOString() }, now), false);
   assert.equal(sandbox.isUsable({ ...snapshot, asOf: undefined }, now), false);
+  const delayed = sandbox.markStale(snapshot);
+  assert.equal(delayed.stale, true);
+  assert.equal(delayed.retryAfterSeconds, 2);
+  assert.equal(delayed.sourceStatus.cost, 'cached');
 });

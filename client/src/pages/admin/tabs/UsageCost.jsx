@@ -116,15 +116,15 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
 
   useEffect(() => {
     if (!(cost?.costDetailsPending || cost?.stale || cost?.costAvailable === false || costError) || costLoading) return undefined;
-    const requestedDelay = Number(cost.retryAfterSeconds || (cost.costDetailsPending ? 15 : 120)) * 1000;
+    const requestedDelay = Number(cost.retryAfterSeconds || (cost.costDetailsPending ? 15 : cost.stale ? 2 : 5)) * 1000;
     const delay = cost.costDetailsPending
       ? Math.min(60000, Math.max(5000, requestedDelay))
-      : Math.min(5 * 60 * 1000, Math.max(30000, requestedDelay));
+      : Math.min(5 * 60 * 1000, Math.max(1000, requestedDelay));
     const timer = window.setTimeout(() => {
       reloadCost?.({ startDate: cost.period?.startDate || startDate, endDate: cost.period?.endDate || endDate, force: false });
     }, delay);
     return () => window.clearTimeout(timer);
-  }, [cost?.costDetailsPending, cost?.stale, cost?.costAvailable, cost?.retryAfterSeconds, cost?.period?.startDate, cost?.period?.endDate, costError, costLoading, reloadCost, startDate, endDate]);
+  }, [cost?.costDetailsPending, cost?.stale, cost?.costAvailable, cost?.retryAfterSeconds, cost?.lastAttemptAt, cost?.period?.startDate, cost?.period?.endDate, costError, costLoading, reloadCost, startDate, endDate]);
 
   const refresh = (force=true) => reloadCost?.({ startDate, endDate, force });
   const apply = () => {
@@ -328,7 +328,7 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
       </div>
     </div>
 
-    <div className="uc2-meta-row"><span className={`uc2-live ${waitingForInitialData || !costDataAvailable?'partial':viewCost.stale || costError?'stale':''}`}><i />{waitingForInitialData?'LOADING AZURE DATA':!costDataAvailable?'LIVE CAPTURE IN PROGRESS':viewCost.stale || costError?'LIVE CAPTURE IN PROGRESS':viewCost.costQuerySource==='cost-details-report'?'AZURE COST REPORT':'LIVE AZURE COST'}</span><span>Selected period: <b>{viewCost.period?.startDate || startDate} → {viewCost.period?.endDate || endDate}</b></span><span>Updated: <b>{viewCost.asOf?new Date(viewCost.asOf).toLocaleString():'—'}</b></span><span>Source: <b>{viewCost.costQuerySource==='cost-details-report'?'Azure Cost Details ActualCost + Azure Monitor':'Azure Cost Management ActualCost + Azure Monitor'}</b></span></div>
+    <div className="uc2-meta-row"><span className={`uc2-live ${waitingForInitialData || !costDataAvailable?'partial':viewCost.stale || costError?'stale':''}`}><i />{waitingForInitialData?'LIVE CAPTURE IN PROGRESS':!costDataAvailable?'LIVE CAPTURE IN PROGRESS':viewCost.stale || costError?'LIVE CAPTURE IN PROGRESS':viewCost.costQuerySource==='cost-details-report'?'AZURE COST REPORT':'LIVE AZURE COST'}</span><span>Selected period: <b>{viewCost.period?.startDate || startDate} → {viewCost.period?.endDate || endDate}</b></span><span>Updated: <b>{viewCost.asOf?new Date(viewCost.asOf).toLocaleString():'—'}</b></span><span>Source: <b>{viewCost.costQuerySource==='cost-details-report'?'Azure Cost Details ActualCost + Azure Monitor':'Azure Cost Management ActualCost + Azure Monitor'}</b></span></div>
     {costDataAvailable && viewCost.costQuerySource === 'cost-details-report' && (
       <div className="uc2-warning uc2-warning-compact">
         <b>Azure Cost Details report:</b> This is Azure-sourced ActualCost, not an estimate. Cost data can update at a different time from Cost Analysis; compare the same subscription/scope, dates, currency and cost type. The dashboard does not add adjustments to force totals to match.
@@ -345,17 +345,19 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
       const warnings = viewCost.warnings || [];
       const throttled = !!viewCost.throttled || warnings.some(w => /throttl|429|deferred/i.test(String(w)));
       const capturedAt = viewCost.asOf ? new Date(viewCost.asOf).toLocaleString() : null;
+      const snapshotAgeMinutes = viewCost.asOf ? Math.max(0, Math.floor((Date.now() - Date.parse(viewCost.asOf)) / 60000)) : null;
+      const snapshotAge = snapshotAgeMinutes == null ? '' : snapshotAgeMinutes < 1 ? 'less than 1 minute old' : `about ${snapshotAgeMinutes} minutes old`;
       const primary = waitingForInitialData
-        ? 'Live capture in progress. Azure Cost Management can take longer; the latest validated snapshot will be displayed if it is no more than 1 hour old.'
+        ? 'Live capture in progress. The dashboard is requesting current Azure data and will immediately show a saved snapshot if available (up to 20 minutes old).'
         : viewCost.costDetailsPending
-        ? `Live capture in progress. Azure is generating or waiting for the Cost Details report and will check again in about ${retryDelayLabel(viewCost.retryAfterSeconds)}. ${costDataAvailable ? `Displaying the latest validated snapshot captured ${capturedAt || 'within the last hour'}.` : 'No validated cost snapshot is available yet.'}`
+        ? `Live capture in progress. Azure is generating or waiting for the Cost Details report and will check again in about ${retryDelayLabel(viewCost.retryAfterSeconds)}. ${costDataAvailable ? `Displaying the latest validated snapshot captured ${capturedAt || 'recently'} (${snapshotAge}).` : 'No validated cost snapshot is available yet.'}`
         : viewCost.stale
-        ? `Live capture in progress. Displaying the latest validated Azure snapshot${capturedAt ? ` captured ${capturedAt}` : ''}; snapshots older than 1 hour are not displayed. The dashboard will refresh automatically.`
+        ? `Live capture in progress. Displaying the latest validated Azure snapshot${capturedAt ? ` captured ${capturedAt} (${snapshotAge})` : ''}; snapshots older than 20 minutes are not displayed. The dashboard will refresh automatically.`
         : costError && costDataAvailable
-        ? `Live capture in progress. The latest refresh failed; displaying the most recent validated Azure snapshot${capturedAt ? ` captured ${capturedAt}` : ''}. Snapshots older than 1 hour are not displayed.`
+        ? `Live capture in progress. The latest refresh failed; displaying the most recent validated Azure snapshot${capturedAt ? ` captured ${capturedAt} (${snapshotAge})` : ''}. Snapshots older than 20 minutes are not displayed.`
         : throttled
         ? (costDataAvailable
-          ? `Live capture in progress. Showing the latest validated Azure snapshot${capturedAt ? ` captured ${capturedAt}` : ''}; snapshots older than 1 hour are not displayed.`
+          ? `Live capture in progress. Showing the latest validated Azure snapshot${capturedAt ? ` captured ${capturedAt} (${snapshotAge})` : ''}; snapshots older than 20 minutes are not displayed.`
           : `Live capture in progress. Azure Cost Management is temporarily throttled; cost values will appear after a valid Azure response.`)
         : (!costDataAvailable
           ? `Live capture in progress. No validated Azure cost snapshot is available yet. The dashboard is retrying automatically; no placeholder cost is shown. ${costError || warnings[0] || ''}`
