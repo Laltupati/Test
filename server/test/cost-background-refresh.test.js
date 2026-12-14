@@ -9,11 +9,15 @@ const start = source.indexOf('async function getCostIntelligence(');
 const end = source.indexOf('\nasync function getCostSummary(', start);
 assert.ok(start >= 0 && end > start);
 
-function createCostReader(savedSnapshot = null) {
+function createCostReader(savedSnapshot = null, failedRefresh = null) {
   const scheduled = [];
+  const backgroundCostResults = new Map();
+  if (failedRefresh) backgroundCostResults.set('background-query:2025-12-01|2026-11-30', failedRefresh);
   const sandbox = {
     SUBSCRIPTION_ID: 'test-subscription',
     COST_BACKGROUND_REFRESH_AFTER_MS: 10 * 60 * 1000,
+    backgroundCostResults,
+    backgroundCostRefreshes: new Map(),
     normalizePeriod: options => ({
       startDate: options.startDate,
       endDate: options.endDate,
@@ -44,4 +48,77 @@ test('dashboard cost requests return immediately and schedule the 12-month query
   assert.equal(scheduled.length, 1);
   assert.equal(scheduled[0][2].startDate, '2025-12-01');
   assert.equal(scheduled[0][2].endDate, '2026-11-30');
+});
+
+test('completed background cost failures are returned with the Azure reason instead of an endless pending status', async () => {
+  const error = 'Subscription-wide Azure Cost query unavailable: HTTP 403 Forbidden';
+  const { getCostIntelligence, scheduled } = createCostReader(null, {
+    at: Date.now(),
+    result: {
+      configured: true,
+      costAvailable: false,
+      costRefreshPending: false,
+      period: { startDate: '2025-12-01', endDate: '2026-11-30' },
+      warnings: [error],
+      retryAfterSeconds: 60,
+    },
+  });
+  const result = await getCostIntelligence([], {
+    startDate: '2025-12-01',
+    endDate: '2026-11-30',
+    backgroundCostRefreshOnly: true,
+  });
+
+  assert.equal(result.costRefreshPending, false);
+  assert.match(result.warnings[0], /HTTP 403 Forbidden/);
+  assert.ok(result.retryAfterSeconds > 0);
+  assert.equal(scheduled.length, 0);
+});
+
+test('a failed background cost query returns before starting resource inventory', async () => {
+  let inventoryCalls = 0;
+  const sandbox = {
+    SUBSCRIPTION_ID: 'test-subscription',
+    cache: { get: () => null, set() {} },
+    normalizePeriod: options => ({
+      startDate: options.startDate,
+      endDate: options.endDate,
+      days: 365,
+      label: `${options.startDate} to ${options.endDate}`,
+    }),
+    parseAppMap: () => ({}),
+    resolveResourceGroupScope: async () => ({
+      resourceGroups: ['test-rg'],
+      allSubscriptionResourceGroups: true,
+      discoverySource: 'subscription',
+    }),
+    cacheKey: () => 'test-cache',
+    effectiveCacheTtlMs: () => 0,
+    hasUsableCostSnapshot: () => false,
+    costSourceAvailable: load => load.costAvailable === true,
+    loadCostRows: async () => ({
+      costAvailable: false,
+      source: 'subscription-cost-query',
+      currency: 'USD',
+      warnings: ['Subscription-wide Azure Cost query unavailable: HTTP 403 Forbidden'],
+    }),
+    listSubscriptionResources: () => {
+      inventoryCalls += 1;
+      return Promise.resolve([]);
+    },
+    listResourcesForGroup: async () => [],
+    throttleRemainingMs: () => 0,
+  };
+  vm.runInNewContext(`${source.slice(start, end)}\nthis.getCostIntelligence = getCostIntelligence;`, sandbox);
+
+  const result = await sandbox.getCostIntelligence([], {
+    startDate: '2025-12-01',
+    endDate: '2026-11-30',
+    _backgroundRefresh: true,
+  });
+
+  assert.equal(result.costAvailable, false);
+  assert.equal(result.costRefreshPending, false);
+  assert.match(result.warnings[0], /HTTP 403 Forbidden/);
+  assert.equal(inventoryCalls, 0);
 });

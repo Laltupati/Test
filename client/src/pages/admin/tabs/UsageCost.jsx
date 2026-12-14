@@ -449,7 +449,9 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
           ? `Azure throttled the latest refresh; showing the cost result collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}). The 20-minute snapshot age limit applies; next retry in about ${retryDelayLabel(viewCost.retryAfterSeconds)}.`
           : `Azure Cost Management throttled the request. Retrying in the background; no recent Azure cost snapshot is available yet.`)
         : (!costDataAvailable
-          ? `No validated Azure cost snapshot is available yet. Azure refresh runs in the background and the dashboard retries automatically; no placeholder cost is shown. ${costError || warnings[0] || ''}`
+          ? viewCost.costRefreshPending
+            ? `No validated Azure cost snapshot is available yet. Azure refresh is still running in the background; no placeholder cost is shown. ${warnings[0] || ''}`
+            : `Azure did not return a valid cost snapshot. The dashboard will retry in about ${retryDelayLabel(viewCost.retryAfterSeconds)}; no placeholder cost is shown. ${costError || warnings[0] || viewCost.error || viewCost.reason || ''}`
           : (costError || warnings[0] || 'Some Azure data is temporarily unavailable.'));
       const nonThrottleWarnings = warnings.filter(w => !/throttl|429|deferred/i.test(String(w)));
       return <div className={`uc2-warning ${throttled?'uc2-warning-compact':''}`}><b>{waitingForInitialData?'Loading Azure data:':throttled?'Azure cost data status:':'Data quality notice:'}</b> {primary}{nonThrottleWarnings.length>0 && <details><summary>Other details</summary><ul>{nonThrottleWarnings.slice(0,6).map((w,i)=><li key={i}>{w}</li>)}</ul></details>}</div>;

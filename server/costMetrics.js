@@ -48,6 +48,7 @@ const INCLUDE_ALL_RESOURCE_GROUPS = String(process.env.AZURE_COST_INCLUDE_ALL_RE
 const cache = new Map();
 const lastSuccessful = new Map();
 const backgroundCostRefreshes = new Map();
+const backgroundCostResults = new Map();
 let costThrottleUntil = 0;
 const costDetailsJobs = new Map();
 
@@ -91,9 +92,58 @@ function findCachedCostSnapshot(useCases, period) {
 
 function scheduleBackgroundCostRefresh(key, useCases, options) {
   if (backgroundCostRefreshes.has(key)) return;
+  backgroundCostResults.delete(key);
   const refresh = Promise.resolve()
     .then(() => getCostIntelligence(useCases, { ...options, force: true, _backgroundRefresh: true }))
-    .catch(err => console.warn('[cost] Background refresh failed:', err.message))
+    .then(result => {
+      if (hasUsableCostSnapshot(result)) return;
+      const warnings = Array.isArray(result?.warnings) && result.warnings.length
+        ? result.warnings
+        : [result?.error || result?.reason || 'Azure Cost Management did not return a valid ActualCost result.'];
+      const retryAfterSeconds = Math.max(
+        30,
+        Number(result?.retryAfterSeconds) || (result?.throttled && throttleRemainingMs()
+          ? Math.ceil(throttleRemainingMs() / 1000)
+          : 60),
+      );
+      backgroundCostResults.set(key, {
+        at: Date.now(),
+        result: {
+          configured: result?.configured !== false,
+          costAvailable: false,
+          costRefreshPending: false,
+          period: result?.period || {
+            startDate: options.startDate,
+            endDate: options.endDate,
+          },
+          totalCost: null,
+          currency: result?.currency || 'USD',
+          sourceStatus: result?.sourceStatus || { cost: 'unavailable' },
+          warnings,
+          throttled: !!result?.throttled,
+          retryAfterSeconds,
+        },
+      });
+      console.warn('[cost] Background refresh returned no valid ActualCost:', warnings.join(' '));
+    })
+    .catch(err => {
+      const retryAfterSeconds = Math.max(30, throttleRemainingMs() ? Math.ceil(throttleRemainingMs() / 1000) : 60);
+      backgroundCostResults.set(key, {
+        at: Date.now(),
+        result: {
+          configured: true,
+          costAvailable: false,
+          costRefreshPending: false,
+          period: { startDate: options.startDate, endDate: options.endDate },
+          totalCost: null,
+          currency: 'USD',
+          sourceStatus: { cost: 'unavailable' },
+          warnings: [`Azure background cost refresh failed: ${err.message}`],
+          retryAfterSeconds,
+        },
+      });
+      console.warn('[cost] Background refresh failed:', err.message);
+    })
     .finally(() => backgroundCostRefreshes.delete(key));
   backgroundCostRefreshes.set(key, refresh);
 }
@@ -1534,9 +1584,21 @@ async function getCostIntelligence(useCases = [], options = {}) {
   if (options.backgroundCostRefreshOnly && !options._backgroundRefresh) {
     const saved = findCachedCostSnapshot(useCases, period);
     const refreshKey = `background-query:${period.startDate}|${period.endDate}`;
+    const failedRefresh = backgroundCostResults.get(refreshKey);
+    const failedRetryMs = failedRefresh
+      ? Math.max(0, Number(failedRefresh.result.retryAfterSeconds || 60) * 1000 - (Date.now() - failedRefresh.at))
+      : 0;
     if (saved) {
       const ageMs = Date.now() - Date.parse(saved.data.asOf);
       const refreshInFlight = backgroundCostRefreshes.has(refreshKey);
+      if (!options.force && failedRefresh && failedRetryMs > 0 && !refreshInFlight) {
+        return {
+          ...staleCostSnapshot(saved.data),
+          costRefreshPending: false,
+          retryAfterSeconds: Math.ceil(failedRetryMs / 1000),
+          warnings: [...new Set([...(saved.data.warnings || []), ...failedRefresh.result.warnings])],
+        };
+      }
       const refreshDue = options.force || ageMs >= COST_BACKGROUND_REFRESH_AFTER_MS || (saved.data.costRefreshPending && !refreshInFlight);
       if (!refreshDue) {
         return {
@@ -1559,6 +1621,10 @@ async function getCostIntelligence(useCases = [], options = {}) {
       return snapshot;
     }
 
+    if (!options.force && failedRefresh && failedRetryMs > 0 && !backgroundCostRefreshes.has(refreshKey)) {
+      return { ...failedRefresh.result, retryAfterSeconds: Math.ceil(failedRetryMs / 1000) };
+    }
+
     scheduleBackgroundCostRefresh(refreshKey, useCases, {
       startDate: period.startDate,
       endDate: period.endDate,
@@ -1567,7 +1633,7 @@ async function getCostIntelligence(useCases = [], options = {}) {
       configured: true,
       costAvailable: false,
       costRefreshPending: true,
-      retryAfterSeconds: 15,
+      retryAfterSeconds: 5,
       period: { startDate: period.startDate, endDate: period.endDate, days: period.days, label: period.label },
       totalCost: null,
       currency: 'USD',
@@ -1617,19 +1683,46 @@ async function getCostIntelligence(useCases = [], options = {}) {
 
   try {
     const warnings = [];
-    // ARM inventory can load in parallel because it uses a different API/quota.
-    // In all-subscription mode use ONE ARM resource-list request instead of one
-    // request per RG. This scales to dozens/hundreds of RGs and avoids ARM bursts.
-    const resourceInventoryPromise = allSubscriptionResourceGroups
-      ? listSubscriptionResources()
-      : Promise.allSettled(resourceGroups.map(rg => listResourcesForGroup(rg)));
-    const costLoadPromise = loadCostRows(resourceGroups, period, allSubscriptionResourceGroups, options);
-    const costLoad = await costLoadPromise;
+    const costLoad = await loadCostRows(resourceGroups, period, allSubscriptionResourceGroups, options);
     warnings.push(...costLoad.warnings);
     const costAvailable = costSourceAvailable(costLoad);
     if (options._backgroundRefresh && costAvailable) {
       cachePrimaryCostSnapshot(key, period, resourceGroups, allSubscriptionResourceGroups, costLoad);
     }
+
+    if (options._backgroundRefresh && !costAvailable) {
+      const retryAfterSeconds = Number(costLoad.retryAfterSeconds)
+        || (throttleRemainingMs() ? Math.ceil(throttleRemainingMs() / 1000) : 60);
+      return {
+        configured: true,
+        period: { startDate: period.startDate, endDate: period.endDate, days: period.days, label: period.label },
+        resourceGroups,
+        resourceGroupCount: resourceGroups.length,
+        allSubscriptionResourceGroups,
+        costAvailable: false,
+        costRefreshPending: false,
+        totalCost: null,
+        currency: costLoad.currency || 'USD',
+        costQuerySource: costLoad.source,
+        throttled: !!costLoad.throttled,
+        retryAfterSeconds,
+        sourceStatus: {
+          cost: 'unavailable',
+          daily: 'unavailable',
+          distributions: 'unavailable',
+          llmBilling: 'unavailable',
+          llmTelemetry: 'unavailable',
+        },
+        warnings: [...new Set([...warnings, 'Azure did not return valid cost data for this period.'])],
+        asOf: new Date().toISOString(),
+      };
+    }
+
+    // In all-subscription mode use ONE ARM resource-list request instead of one
+    // request per RG. This scales to dozens/hundreds of RGs and avoids ARM bursts.
+    const resourceInventoryPromise = allSubscriptionResourceGroups
+      ? listSubscriptionResources()
+      : Promise.allSettled(resourceGroups.map(rg => listResourcesForGroup(rg)));
     const resourceInventoryResult = await resourceInventoryPromise;
 
     // Meter-level cost is a second Cost Management query. Never issue it while
