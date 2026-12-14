@@ -1178,7 +1178,7 @@ app.get('/api/admin/cost', requireEntraAuth, async (req, res) => {
     const endDate = req.query.end || req.query.endDate || undefined;
     const forceText = String(req.query.force || '').toLowerCase();
     const force = forceText === '1' || forceText === 'true';
-    res.json(await costMetrics.getCostIntelligence(useCases, { startDate, endDate, force, costReportOnly: true }));
+    res.json(await costMetrics.getCostIntelligence(useCases, { startDate, endDate, force, backgroundCostRefreshOnly: true }));
   } catch (error) {
     res.status(500).json({ configured: true, error: error.message });
   }

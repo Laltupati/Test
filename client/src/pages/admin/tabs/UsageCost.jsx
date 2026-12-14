@@ -17,7 +17,23 @@ const retryDelayLabel = (value) => {
   return seconds < 60 ? `${seconds} seconds` : `${Math.ceil(seconds / 60)} minute${Math.ceil(seconds / 60) === 1 ? '' : 's'}`;
 };
 const isoToday = () => new Date().toISOString().slice(0, 10);
-const monthStart = () => `${new Date().getUTCFullYear()}-${String(new Date().getUTCMonth() + 1).padStart(2, '0')}-01`;
+const defaultCostPeriod = () => {
+  const now = new Date();
+  const end = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 0));
+  const start = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth() - 11, 1));
+  return { startDate: start.toISOString().slice(0, 10), endDate: end.toISOString().slice(0, 10) };
+};
+const addUtcDays = (date, days) => {
+  const value = new Date(`${date}T00:00:00Z`);
+  if (Number.isNaN(value.getTime())) return '';
+  value.setUTCDate(value.getUTCDate() + days);
+  return value.toISOString().slice(0, 10);
+};
+const isWithinCostRangeLimit = (start, end) => {
+  const from = Date.parse(`${start}T00:00:00Z`);
+  const to = Date.parse(`${end}T00:00:00Z`);
+  return Number.isFinite(from) && Number.isFinite(to) && to >= from && Math.floor((to - from) / 86400000) + 1 <= 366;
+};
 const fmtDate = (raw) => {
   const s = String(raw || '');
   const compactDate = s.match(/^(\d{4})(\d{2})(\d{2})$/);
@@ -68,6 +84,54 @@ function LineChart({ rows = [], series = [], currency = null, height = 180 }) {
   </div>;
 }
 
+function MonthlyCostChart({ rows = [], currency = 'USD' }) {
+  if (!rows.length) return <Empty>No monthly cost data returned for the selected period.</Empty>;
+  const width = 760;
+  const height = 225;
+  const left = 60;
+  const right = 12;
+  const top = 14;
+  const bottom = 38;
+  const plotHeight = height - top - bottom;
+  const slotWidth = (width - left - right) / rows.length;
+  const maxAmount = Math.max(...rows.map(row => Number(row.amount || 0)), 1);
+  const y = value => top + plotHeight - (Number(value || 0) / maxAmount) * plotHeight;
+  const formatAxis = value => `${currency} ${compact(value)}`;
+
+  return <div className="uc2-monthly-chart">
+    <svg viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" role="img" aria-label="Monthly Azure actual cost trend">
+      <defs>
+        <linearGradient id="uc2-monthly-cost-gradient" x1="0" x2="0" y1="0" y2="1">
+          <stop offset="0%" stopColor="#168cff" />
+          <stop offset="100%" stopColor="#20c4d8" />
+        </linearGradient>
+      </defs>
+      {[0, 0.25, 0.5, 0.75, 1].map((fraction, index) => {
+        const value = maxAmount * fraction;
+        const yy = y(value);
+        return <g key={index}>
+          <line x1={left} x2={width - right} y1={yy} y2={yy} className="uc2-grid-line" />
+          <text x={left - 8} y={yy + 3} className="uc2-axis-label" textAnchor="end">{formatAxis(value)}</text>
+        </g>;
+      })}
+      {rows.map((row, index) => {
+        const amount = Number(row.amount || 0);
+        const barHeight = Math.max(0, height - bottom - y(amount));
+        const barWidth = Math.min(42, slotWidth * 0.58);
+        const x = left + index * slotWidth + (slotWidth - barWidth) / 2;
+        const monthLabel = new Date(`${row.month}-01T00:00:00Z`).toLocaleDateString(undefined, { month: 'short', year: '2-digit' });
+        return <g key={row.month}>
+          <rect className="uc2-monthly-bar" x={x} y={y(amount)} width={barWidth} height={barHeight} rx="5">
+            <title>{`${monthLabel}: ${money(amount, currency)}`}</title>
+          </rect>
+          <text x={left + index * slotWidth + slotWidth / 2} y={height - 10} className="uc2-axis-label" textAnchor="middle">{monthLabel}</text>
+        </g>;
+      })}
+    </svg>
+    <div className="uc2-monthly-legend"><i />Monthly ActualCost</div>
+  </div>;
+}
+
 function HorizontalBars({ rows = [], valueKey = 'amount', labelKey = 'name', currency = null, maxRows = 8, scrollable = false }) {
   const data = rows.slice(0, maxRows); if (!data.length) return <Empty>No data returned for the selected period.</Empty>;
   const max = Math.max(...data.map(x => Number(x[valueKey] || 0)), 1);
@@ -99,8 +163,8 @@ function toCsv(headers, rows) { return [headers, ...rows].map(r=>r.map(csvEscape
 
 export default function UsageCost({ cost, costLoading = false, costError = null, reloadCost }) {
   const [dashboard, setDashboard] = useState('resource');
-  const [startDate, setStartDate] = useState(cost?.period?.startDate || monthStart());
-  const [endDate, setEndDate] = useState(cost?.period?.endDate || isoToday());
+  const [startDate, setStartDate] = useState(() => cost?.period?.startDate || defaultCostPeriod().startDate);
+  const [endDate, setEndDate] = useState(() => cost?.period?.endDate || defaultCostPeriod().endDate);
   const [groupFilter, setGroupFilter] = useState('all');
   const [serviceFilter, setServiceFilter] = useState('all');
   const [regionFilter, setRegionFilter] = useState('all');
@@ -128,11 +192,16 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
 
   const refresh = (force=true) => reloadCost?.({ startDate, endDate, force });
   const apply = () => {
-    if (!startDate || !endDate || endDate < startDate) return;
+    if (!isWithinCostRangeLimit(startDate, endDate)) return;
     reloadCost?.({ startDate, endDate, force: true });
   };
+  const earliestStartDate = endDate ? addUtcDays(endDate, -365) : undefined;
+  const latestEndDate = startDate
+    ? [isoToday(), addUtcDays(startDate, 365)].sort()[0]
+    : isoToday();
+  const validDateRange = isWithinCostRangeLimit(startDate, endDate);
 
-  const real = !!cost?.configured && (Array.isArray(cost?.resources) || Array.isArray(cost?.dailyCost));
+  const real = !!cost?.configured && (Array.isArray(cost?.resources) || Array.isArray(cost?.dailyCost) || cost?.costRefreshPending || cost?.costAvailable === false);
   const currency = cost?.currency || 'USD';
   const waitingForInitialData = !cost && !costError;
   const viewCost = cost || {
@@ -171,9 +240,6 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
     : !costDataAvailable
       ? 'AWAITING VALID COST DATA'
       : `${costSourceLabel} · COLLECTED ${snapshotAge || 'just now'}`;
-  const sourceStatusLabel = status => status === 'cached'
-    ? `COLLECTED ${snapshotAge || 'EARLIER'}`
-    : String(status || 'unknown').toUpperCase();
   const groups = (cost?.byResourceGroup?.length ? cost.byResourceGroup : (cost?.resourceGroups || []).map(name => ({ name, amount: null })));
   const services = cost?.byService || [];
   const regions = cost?.byRegion || [];
@@ -218,6 +284,22 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
     const m=new Map(); datedDetails.forEach(r=>{const d=String(r.usageDate||'').slice(0,10); if(d)m.set(d,(m.get(d)||0)+Number(r.cost||0));});
     const out=[]; for(let d=new Date(`${startDate}T00:00:00Z`),e=new Date(`${endDate}T00:00:00Z`);d<=e;d=new Date(d.getTime()+86400000)){const k=d.toISOString().slice(0,10);out.push({date:k,amount:m.get(k)||0,currency});} return out;
   },[hasDashboardFilter,cost?.dailyCost,filteredDetails,startDate,endDate,currency]);
+  const monthlyCostTrend = useMemo(() => {
+    const amountsByMonth = new Map();
+    filteredDaily.forEach(row => {
+      const month = String(row.date || '').slice(0, 7);
+      if (month) amountsByMonth.set(month, (amountsByMonth.get(month) || 0) + Number(row.amount || 0));
+    });
+    const start = new Date(`${String(startDate).slice(0, 7)}-01T00:00:00Z`);
+    const end = new Date(`${String(endDate).slice(0, 7)}-01T00:00:00Z`);
+    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return [];
+    const rows = [];
+    for (let month = start; month <= end; month = new Date(Date.UTC(month.getUTCFullYear(), month.getUTCMonth() + 1, 1))) {
+      const key = month.toISOString().slice(0, 7);
+      rows.push({ month: key, amount: amountsByMonth.get(key) || 0 });
+    }
+    return rows;
+  }, [filteredDaily, startDate, endDate]);
   const aggregateFiltered = (keyFn) => { const m=new Map(); filteredResources.forEach(r=>{const k=keyFn(r)||'Unknown';m.set(k,(m.get(k)||0)+Number(r.cost||0));}); return [...m].map(([name,amount])=>({name,amount})).sort((a,b)=>b.amount-a.amount); };
   const filteredServices = useMemo(()=>hasDashboardFilter?aggregateFiltered(r=>r.serviceName||r.type):services,[hasDashboardFilter,filteredResources,services]);
   const filteredRegions = useMemo(()=>hasDashboardFilter?aggregateFiltered(r=>r.location||'Unknown'):regions,[hasDashboardFilter,filteredResources,regions]);
@@ -331,11 +413,11 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
 
   return <div className="uc2-page">
     <div className="uc2-toolbar">
-      <div><div className="uc2-eyebrow">AZURE FINOPS + GENAI OBSERVABILITY</div><h1>Usage & Cost</h1><p>Azure ActualCost report and Azure OpenAI token telemetry. No end-user data is collected.</p></div>
+      <div><div className="uc2-eyebrow">AZURE FINOPS + GENAI OBSERVABILITY</div><h1>Usage & Cost</h1><p>Azure ActualCost data and Azure OpenAI token telemetry. No end-user data is collected.</p></div>
       <div className="uc2-controls">
-        <label>From<input type="date" value={startDate} max={endDate || isoToday()} onChange={e=>setStartDate(e.target.value)} /></label>
-        <label>To<input type="date" value={endDate} min={startDate} max={isoToday()} onChange={e=>setEndDate(e.target.value)} /></label>
-        <button className="uc2-primary" onClick={apply} disabled={costLoading || !startDate || !endDate || endDate < startDate}>{costLoading?'Loading…':'Apply'}</button>
+        <label title="Select up to 12 months of Azure cost data">From<input type="date" value={startDate} min={earliestStartDate} max={endDate || isoToday()} onChange={e=>setStartDate(e.target.value)} /></label>
+        <label title="Select up to 12 months of Azure cost data">To<input type="date" value={endDate} min={startDate} max={latestEndDate} onChange={e=>setEndDate(e.target.value)} /></label>
+        <button className="uc2-primary" onClick={apply} disabled={costLoading || !validDateRange}>{costLoading?'Loading…':'Apply'}</button>
         <select className="uc2-export" defaultValue="" onChange={e=>{if(e.target.value) exportData(e.target.value); e.target.value='';}}><option value="" disabled>Export ▾</option><option value="resource" disabled={!costDataAvailable}>Resource cost CSV</option><option value="llm">LLM token CSV</option><option value="llm-cost" disabled={!costDataAvailable}>LLM cost CSV</option><option value="llm-template" disabled={!costDataAvailable}>LLM token cost template CSV</option><option value="json">Full snapshot JSON</option></select>
         <button className="uc2-secondary" onClick={()=>refresh(true)} disabled={costLoading}>↻ Refresh</button>
       </div>
@@ -347,34 +429,27 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
         <b>Azure Cost Details report:</b> This is Azure-sourced ActualCost, not an estimate. Cost data can update at a different time from Cost Analysis; compare the same subscription/scope, dates, currency and cost type. The dashboard does not add adjustments to force totals to match.
       </div>
     )}
-    <div className="uc2-meta-row uc2-source-status">
-      <span>Cost: <b>{sourceStatusLabel(viewCost.sourceStatus?.cost || (viewCost.stale?'cached':'unknown'))}</b></span>
-      <span>Daily trend: <b>{sourceStatusLabel(viewCost.sourceStatus?.daily||'unknown')}</b></span>
-      <span>Distributions: <b>{sourceStatusLabel(viewCost.sourceStatus?.distributions||'unknown')}</b></span>
-      <span>LLM billing: <b>{sourceStatusLabel(viewCost.sourceStatus?.llmBilling||'unknown')}</b></span>
-      <span>LLM telemetry: <b>{sourceStatusLabel(viewCost.sourceStatus?.llmTelemetry||'unknown')}</b></span>
-    </div>
-    {(waitingForInitialData || viewCost.partial || viewCost.stale || costError) && (() => {
+    {(waitingForInitialData || viewCost.costRefreshPending || viewCost.costAvailable === false || viewCost.partial || viewCost.stale || costError) && (() => {
       const warnings = viewCost.warnings || [];
       const throttled = !!viewCost.throttled || warnings.some(w => /throttl|429|deferred/i.test(String(w)));
       const delayedSources = ['daily', 'distributions', 'llmBilling', 'llmTelemetry']
         .filter(source => viewCost.sourceStatus?.[source] && viewCost.sourceStatus[source] !== 'live');
       const primary = waitingForInitialData
-        ? 'Requesting Azure Cost Management data. A report collected within the last 20 minutes is shown while the latest request completes.'
+        ? 'Loading the saved Azure Cost Management snapshot. Azure refreshes run in the background; only snapshots collected within the last 20 minutes are shown.'
         : viewCost.costDetailsPending
         ? `Azure Cost Details report is still processing; it will be checked again in about ${retryDelayLabel(viewCost.retryAfterSeconds)}. ${costDataAvailable ? `Showing the report collected at ${capturedAt || 'an unknown time'} (${snapshotAge}).` : 'No validated Azure cost report is available yet.'}`
         : viewCost.stale
-        ? `Showing the ${viewCost.costQuerySource === 'cost-details-report' ? 'Azure Cost Details report' : 'Azure Cost Management result'} collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}). The report age limit is 20 minutes; refresh retries automatically.`
+        ? `Showing the ${viewCost.costQuerySource === 'cost-details-report' ? 'Azure Cost Details report' : 'Azure Cost Management result'} collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}). A background refresh is running; snapshots older than 20 minutes are not used.`
         : costError && costDataAvailable
-        ? `The latest refresh failed; showing the Azure cost result collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}). The report age limit is 20 minutes.`
+        ? `The latest refresh failed; showing the Azure cost result collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}). Snapshots older than 20 minutes are not used.`
         : viewCost.partial && costDataAvailable && viewCost.sourceStatus?.cost === 'live'
         ? `Azure ActualCost collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}).${delayedSources.length ? ` Supporting sources are still refreshing: ${delayedSources.join(', ')}.` : ''}`
         : throttled
         ? (costDataAvailable
-          ? `Azure throttled the latest refresh; showing the cost result collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}). The 20-minute report age limit applies; next retry in about ${retryDelayLabel(viewCost.retryAfterSeconds)}.`
-          : `Azure Cost Management throttled the request. Retrying automatically; no Azure cost report is available yet.`)
+          ? `Azure throttled the latest refresh; showing the cost result collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}). The 20-minute snapshot age limit applies; next retry in about ${retryDelayLabel(viewCost.retryAfterSeconds)}.`
+          : `Azure Cost Management throttled the request. Retrying in the background; no recent Azure cost snapshot is available yet.`)
         : (!costDataAvailable
-          ? `No validated Azure cost snapshot is available yet. The dashboard is retrying automatically; no placeholder cost is shown. ${costError || warnings[0] || ''}`
+          ? `No validated Azure cost snapshot is available yet. Azure refresh runs in the background and the dashboard retries automatically; no placeholder cost is shown. ${costError || warnings[0] || ''}`
           : (costError || warnings[0] || 'Some Azure data is temporarily unavailable.'));
       const nonThrottleWarnings = warnings.filter(w => !/throttl|429|deferred/i.test(String(w)));
       return <div className={`uc2-warning ${throttled?'uc2-warning-compact':''}`}><b>{waitingForInitialData?'Loading Azure data:':throttled?'Azure cost data status:':'Data quality notice:'}</b> {primary}{nonThrottleWarnings.length>0 && <details><summary>Other details</summary><ul>{nonThrottleWarnings.slice(0,6).map((w,i)=><li key={i}>{w}</li>)}</ul></details>}</div>;
@@ -386,7 +461,7 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
       <div className="uc2-filterbar"><select value={groupFilter} onChange={e=>setGroupFilter(e.target.value)}><option value="all">All resource groups</option>{groups.map(g=><option key={g.name} value={g.name}>{g.name}</option>)}</select><select value={serviceFilter} onChange={e=>setServiceFilter(e.target.value)}><option value="all">All services</option>{serviceNames.map(s=><option key={s}>{s}</option>)}</select><select value={regionFilter} onChange={e=>setRegionFilter(e.target.value)}><option value="all">All regions</option>{regionNames.map(r=><option key={r}>{r}</option>)}</select><input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search resources…" /></div>
       <div className="uc2-kpis"><Stat label="Actual Azure Cost" value={costDataAvailable?money(filteredTotal,currency):'—'} sub={costDataAvailable?`${viewCost.period?.days||0} day selected period`:waitingForInitialData?'Waiting for Azure Cost Management':'Awaiting valid Azure cost data'} tone="cyan"/><Stat label="Resource-attributed Cost" value={costDataAvailable?money(hasDashboardFilter?filteredTotal:viewCost.resourceAttributedCost,currency):'—'} sub={costDataAvailable?'Cost tied to ResourceId':waitingForInitialData?'Waiting for resource costs':'Awaiting valid Azure cost data'}/><Stat label="Total Resources" value={waitingForInitialData?'—':compact(hasDashboardFilter?filteredResources.length:viewCost.resourceCount)} sub={waitingForInitialData?'Loading ARM inventory':'ARM resource inventory'} tone="blue"/><Stat label="Resource Groups" value={waitingForInitialData?'—':compact(hasDashboardFilter?new Set(filteredResources.map(r=>String(r.resourceGroup||'').toLowerCase()).filter(Boolean)).size:viewCost.resourceGroupCount)} sub={waitingForInitialData?'Loading resource groups':hasDashboardFilter?"Filtered resource groups":(viewCost.allSubscriptionResourceGroups ? "All subscription resource groups" : "Configured cost scopes")} tone="green"/><Stat label="Azure Services" value={waitingForInitialData?'—':compact(hasDashboardFilter?new Set(filteredResources.map(r=>r.serviceName||r.type).filter(Boolean)):serviceCount)} sub={waitingForInitialData?'Loading ARM inventory':'ARM resource inventory'} tone="purple"/></div>
       <div className="uc2-grid resource-grid">
-        <Panel title="Daily Azure Cost Trend" subtitle="ActualCost from Azure Cost Management" className="span-2">{costDataAvailable?<LineChart rows={filteredDaily} series={[{key:'amount',label:'Actual cost'}]} currency={currency}/>:<Empty>{waitingForInitialData?'Waiting for Azure Cost Management…':'Awaiting valid Azure cost data.'}</Empty>}</Panel>
+        <Panel title="Monthly Azure Cost Trend" subtitle="ActualCost by month for the selected period" className="span-2">{costDataAvailable?<MonthlyCostChart rows={monthlyCostTrend} currency={currency}/>:<Empty>{waitingForInitialData?'Waiting for Azure Cost Management…':'Awaiting valid Azure cost data.'}</Empty>}</Panel>
         <Panel title="Cost by Service" subtitle="Resource-attributed spend">{costDataAvailable?<Donut rows={filteredServices} total={filteredTotal} currency={currency}/>:<Empty>{waitingForInitialData?'Waiting for Azure Cost Management…':'Cost distribution will appear after the next successful Azure Cost refresh.'}</Empty>}</Panel>
         <Panel title="Cost by Resource Group" subtitle={viewCost.allSubscriptionResourceGroups ? "Actual cost across all subscription resource groups" : "Actual cost grouped by configured resource groups"} className="span-2">{costDataAvailable?<HorizontalBars rows={filteredGroups} currency={currency} maxRows={filteredGroups.length} scrollable/>:<Empty>{waitingForInitialData?'Waiting for Azure Cost Management…':'Resource groups are discovered, but cost values are awaiting Azure Cost Management.'}</Empty>}</Panel>
         <Panel title="Cost by Region" subtitle="Resource-attributed geographic distribution">{costDataAvailable?<Donut rows={filteredRegions} total={filteredTotal} currency={currency} centerLabel="Attributed"/>:<Empty>{waitingForInitialData?'Waiting for Azure Cost Management…':'Region cost distribution is temporarily unavailable.'}</Empty>}</Panel>

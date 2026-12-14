@@ -16,12 +16,15 @@ const POLL_MS = 20000;
 const MAX_COST_SNAPSHOT_AGE_MS = 20 * 60 * 1000;
 
 const defaultCostPeriod = () => {
-  const endDate = new Date().toISOString().slice(0, 10);
-  return { startDate: `${endDate.slice(0, 7)}-01`, endDate };
+  const now = new Date();
+  const end = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 0));
+  const start = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth() - 11, 1));
+  return { startDate: start.toISOString().slice(0, 10), endDate: end.toISOString().slice(0, 10) };
 };
 
 const hasUsableCostSnapshot = (data) => {
-  if (!data || data.configured === false || data.costAvailable === false || data.costQuerySource !== 'cost-details-report') return false;
+  if (!data || data.configured === false || data.costAvailable === false) return false;
+  if (!['cost-details-report', 'subscription-compact-query'].includes(data.costQuerySource)) return false;
   const capturedAt = Date.parse(data.asOf || '');
   if (!Number.isFinite(capturedAt) || Date.now() - capturedAt < 0 || Date.now() - capturedAt > MAX_COST_SNAPSHOT_AGE_MS) return false;
   if (data.costAvailable === true && data.totalCost != null && Number.isFinite(Number(data.totalCost))) return true;
@@ -145,7 +148,8 @@ const AdminUseCase2 = () => {
   const loadCost = useCallback((options = {}) => {
     const hasRange = options?.startDate || options?.endDate;
     if (hasRange) costRangeRef.current = { startDate: options.startDate, endDate: options.endDate };
-    const activeRange = hasRange ? costRangeRef.current : costRangeRef.current;
+    const activeRange = costRangeRef.current || defaultCostPeriod();
+    costRangeRef.current = activeRange;
     const params = new URLSearchParams();
     if (activeRange?.startDate) params.set('start', activeRange.startDate);
     if (activeRange?.endDate) params.set('end', activeRange.endDate);

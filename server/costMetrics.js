@@ -30,7 +30,7 @@ const BUDGET_NAME = process.env.AZURE_BUDGET_NAME;
 const BUDGET_OVERRIDE = Number(process.env.AZURE_COST_MONTHLY_BUDGET || 0) || null;
 const CACHE_TTL_MS = Number(process.env.AZURE_COST_CACHE_TTL_MS || 5 * 60 * 1000);
 const MAX_STALE_COST_AGE_MS = 20 * 60 * 1000;
-const COST_REPORT_REFRESH_AFTER_MS = 10 * 60 * 1000;
+const COST_BACKGROUND_REFRESH_AFTER_MS = 10 * 60 * 1000;
 const COST_RETRY_ATTEMPTS = Math.max(1, Number(process.env.AZURE_COST_RETRY_ATTEMPTS || 2));
 const COST_RETRY_BASE_MS = Math.max(500, Number(process.env.AZURE_COST_RETRY_BASE_MS || 3000));
 const COST_THROTTLE_COOLDOWN_MS = Math.max(5 * 60 * 1000, Number(process.env.AZURE_COST_THROTTLE_COOLDOWN_MS || 10 * 60 * 1000));
@@ -62,7 +62,8 @@ function effectiveCacheTtlMs(data) {
 }
 
 function hasUsableCostSnapshot(data, now = Date.now()) {
-  if (!data || data.configured === false || data.costAvailable === false || data.costQuerySource !== 'cost-details-report') return false;
+  if (!data || data.configured === false || data.costAvailable === false) return false;
+  if (!['cost-details-report', 'subscription-compact-query'].includes(data.costQuerySource)) return false;
   const capturedAt = Date.parse(data.asOf || '');
   if (!Number.isFinite(capturedAt) || now - capturedAt < 0 || now - capturedAt > MAX_STALE_COST_AGE_MS) return false;
   const hasTotal = data.totalCost != null && Number.isFinite(Number(data.totalCost));
@@ -110,7 +111,7 @@ function staleCostSnapshot(data) {
     retryAfterSeconds,
     lastAttemptAt: new Date().toISOString(),
     sourceStatus: { ...(data.sourceStatus || {}), cost: 'cached', daily: 'cached', distributions: 'cached' },
-    warnings: [...new Set([...(data.warnings || []), 'Live capture is in progress; displaying the latest validated Azure snapshot.'])],
+    warnings: [...new Set([...(data.warnings || []), 'Azure data refresh is in progress; displaying the latest collected snapshot.'])],
   };
 }
 
@@ -435,9 +436,11 @@ function startOfCurrentMonthUtc() {
 }
 
 function normalizePeriod(options = {}) {
-  const today = new Date().toISOString().slice(0, 10);
-  const startDate = String(options.startDate || options.start || startOfCurrentMonthUtc()).slice(0, 10);
-  const endDate = String(options.endDate || options.end || today).slice(0, 10);
+  const now = new Date();
+  const defaultEnd = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 0));
+  const defaultStart = new Date(Date.UTC(defaultEnd.getUTCFullYear(), defaultEnd.getUTCMonth() - 11, 1));
+  const startDate = String(options.startDate || options.start || defaultStart.toISOString().slice(0, 10)).slice(0, 10);
+  const endDate = String(options.endDate || options.end || defaultEnd.toISOString().slice(0, 10)).slice(0, 10);
   const start = new Date(`${startDate}T00:00:00.000Z`);
   const endInclusive = new Date(`${endDate}T00:00:00.000Z`);
   if (Number.isNaN(start.getTime()) || Number.isNaN(endInclusive.getTime())) throw new Error('Invalid cost date range. Use YYYY-MM-DD.');
@@ -1454,11 +1457,48 @@ async function getCostIntelligence(useCases = [], options = {}) {
   if (!SUBSCRIPTION_ID) return { configured: false, reason: 'AZURE_SUBSCRIPTION_ID is not configured.' };
 
   const period = normalizePeriod(options);
+  if (options.backgroundCostRefreshOnly && !options._backgroundRefresh) {
+    const saved = findCachedCostSnapshot(useCases, period);
+    const refreshKey = `background-query:${period.startDate}|${period.endDate}`;
+    if (saved) {
+      const ageMs = Date.now() - Date.parse(saved.data.asOf);
+      const refreshDue = options.force || ageMs >= COST_BACKGROUND_REFRESH_AFTER_MS;
+      if (!refreshDue) return { ...saved.data, stale: false, partial: false };
+
+      const snapshot = staleCostSnapshot(saved.data);
+      snapshot.retryAfterSeconds = 15;
+      snapshot.costRefreshPending = true;
+      snapshot.costDetailsPending = false;
+      cache.set(saved.key, { at: Date.now(), data: snapshot });
+      scheduleBackgroundCostRefresh(refreshKey, useCases, {
+        startDate: period.startDate,
+        endDate: period.endDate,
+      });
+      return snapshot;
+    }
+
+    scheduleBackgroundCostRefresh(refreshKey, useCases, {
+      startDate: period.startDate,
+      endDate: period.endDate,
+    });
+    return {
+      configured: true,
+      costAvailable: false,
+      costRefreshPending: true,
+      retryAfterSeconds: 15,
+      period: { startDate: period.startDate, endDate: period.endDate, days: period.days, label: period.label },
+      totalCost: null,
+      currency: 'USD',
+      sourceStatus: { cost: 'pending', daily: 'pending', distributions: 'pending' },
+      warnings: ['No recent cost snapshot is available. Azure is refreshing cost data in the background.'],
+    };
+  }
+
   if (options.costReportOnly && !options._backgroundRefresh) {
     const saved = findCachedCostSnapshot(useCases, period);
     if (saved) {
       const ageMs = Date.now() - Date.parse(saved.data.asOf);
-      const refreshDue = options.force || saved.data.costDetailsPending || ageMs >= COST_REPORT_REFRESH_AFTER_MS;
+      const refreshDue = options.force || saved.data.costDetailsPending || ageMs >= COST_BACKGROUND_REFRESH_AFTER_MS;
       if (!refreshDue) return { ...saved.data, stale: false, partial: false };
 
       const snapshot = staleCostSnapshot(saved.data);

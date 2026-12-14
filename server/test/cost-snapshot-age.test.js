@@ -30,6 +30,7 @@ test('valid Azure cost snapshots are usable only within the last 20 minutes', ()
   };
 
   assert.equal(sandbox.isUsable(snapshot, now), true);
+  assert.equal(sandbox.isUsable({ ...snapshot, costQuerySource: 'subscription-compact-query' }, now), true);
   assert.equal(sandbox.isUsable({ ...snapshot, dailyCost: [], byService: [], byRegion: [] }, now), true);
   assert.equal(sandbox.isUsable({ ...snapshot, asOf: new Date(now - 20 * 60 * 1000 - 1).toISOString() }, now), false);
   assert.equal(sandbox.isUsable({ ...snapshot, asOf: undefined }, now), false);

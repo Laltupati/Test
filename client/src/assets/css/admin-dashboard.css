@@ -2452,6 +2452,11 @@
 }
 .uc2-page .uc-config-card h2 { color: #002060; }
 .uc2-page .uc-config-card p { color: #536f96; }
+.uc2-monthly-chart svg { width: 100%; height: 220px; overflow: visible; }
+.uc2-monthly-bar { fill: url(#uc2-monthly-cost-gradient); transition: filter .16s ease, opacity .16s ease; }
+.uc2-monthly-bar:hover { filter: brightness(1.08); }
+.uc2-monthly-legend { display: flex; align-items: center; justify-content: center; gap: 7px; margin-top: 2px; color: #536f96; font-size: 9px; }
+.uc2-monthly-legend i { width: 9px; height: 9px; border-radius: 3px; background: linear-gradient(135deg, #168cff, #20c4d8); }
 
 /* Semantic health-state palette */
 .ad-badge-ok { color: #16803c; background: #eaf5ee; }
