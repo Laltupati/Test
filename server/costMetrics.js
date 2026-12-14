@@ -634,7 +634,23 @@ function cleanAzureError(err) {
   if (!err) return 'Azure request failed.';
   if (isCostThrottleError(err)) {
     const mins = Math.max(1, Math.ceil(throttleRemainingMs() / 60000));
-    return `Azure Cost refresh deferred by Azure throttling. Latest available snapshot will be used; next server retry in about ${mins} minute${mins===1?'':'s'}.`;
+    let detail = '';
+    if (err.azureBody) {
+      try {
+        const body = JSON.parse(err.azureBody);
+        const error = body?.error || body;
+        const code = error?.code;
+        const message = error?.message || body?.message;
+        detail = [code, message].filter(Boolean).join(': ');
+      } catch {
+        detail = String(err.azureBody).replace(/\s+/g, ' ').slice(0, 240);
+      }
+    }
+    const reason = err.code === 'COST_THROTTLED'
+      ? 'the request was skipped during the server-side throttle cooldown'
+      : `Azure returned HTTP 429${detail ? `: ${detail}` : ''}`;
+    const requestId = err.azureRequestId ? ` Request ID: ${err.azureRequestId}.` : '';
+    return `Azure Cost Management throttling: ${reason}. Retry in about ${mins} minute${mins===1?'':'s'}.${requestId}`;
   }
   try {
     const body = JSON.parse(err.azureBody || '{}');
@@ -661,6 +677,7 @@ async function fetchAzure(url, options = {}, label = 'Azure API') {
       const waitMs = retryDelayMs(res, attempt);
       const err = new Error(`${label} failed: 429 ${lastText.slice(0, 500)}`);
       err.status = 429; err.azureBody = lastText; err.retryAfterMs = waitMs;
+      err.azureRequestId = res.headers.get('x-ms-request-id') || res.headers.get('x-ms-correlation-request-id');
       throw err;
     }
     if (!retryable || attempt === COST_RETRY_ATTEMPTS - 1) break;
@@ -1015,6 +1032,13 @@ async function loadCostRows(resourceGroups, period, allSubscriptionResourceGroup
   } catch (err) {
     if (isCostThrottleError(err)) {
       warnings.push(cleanAzureError(err));
+      if (err.code === 'COST_THROTTLED') {
+        return {
+          costRows: [], dailyRows: [], totalCost: null, groupTotals: [],
+          source: 'throttled', warnings, throttled: true, costAvailable: false,
+          retryAfterSeconds: Math.max(1, Math.ceil(throttleRemainingMs() / 1000)),
+        };
+      }
       try {
         const fallback = await tryCostDetailsReportFallback(resourceGroups, period, allSubscriptionResourceGroups);
         if (fallback?.costAvailable) {
