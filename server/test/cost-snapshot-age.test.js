@@ -6,7 +6,7 @@ const vm = require('node:vm');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'costMetrics.js'), 'utf8');
 
-test('only complete Azure cost snapshots captured within the last 20 minutes are usable', () => {
+test('valid Azure cost snapshots are usable only within the last 20 minutes', () => {
   const start = source.indexOf('const MAX_STALE_COST_AGE_MS');
   const end = source.indexOf('\nfunction loadPersistentCostCache(', start);
   assert.ok(start >= 0 && end > start);

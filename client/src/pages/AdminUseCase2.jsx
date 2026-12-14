@@ -15,6 +15,11 @@ import '../assets/css/admin-dashboard.css';
 const POLL_MS = 20000;
 const MAX_COST_SNAPSHOT_AGE_MS = 20 * 60 * 1000;
 
+const defaultCostPeriod = () => {
+  const endDate = new Date().toISOString().slice(0, 10);
+  return { startDate: `${endDate.slice(0, 7)}-01`, endDate };
+};
+
 const hasUsableCostSnapshot = (data) => {
   if (!data || data.configured === false || data.costAvailable === false) return false;
   const capturedAt = Date.parse(data.asOf || '');
@@ -25,6 +30,14 @@ const hasUsableCostSnapshot = (data) => {
   if (data.partial && !hasDaily && !hasNonZeroResource && Number(data.totalCost || 0) === 0) return false;
   return hasDaily || hasNonZeroResource || (data.totalCost != null && !data.partial);
 };
+
+const asCachedCostSnapshot = (snapshot) => ({
+  ...snapshot,
+  stale: true,
+  partial: true,
+  lastAttemptAt: new Date().toISOString(),
+  sourceStatus: { ...(snapshot.sourceStatus || {}), cost: 'cached', daily: 'cached', distributions: 'cached' },
+});
 
 const AdminUseCase2 = () => {
   const { instance, accounts, inProgress } = useMsal();
@@ -51,21 +64,14 @@ const AdminUseCase2 = () => {
       const cached = window.sessionStorage.getItem('genai-admin-cost-snapshot');
       if (!cached) return null;
       const parsed = JSON.parse(cached);
-      if (hasUsableCostSnapshot(parsed)) {
-        return {
-          ...parsed,
-          stale: true,
-          partial: true,
-          lastAttemptAt: new Date().toISOString(),
-          sourceStatus: { ...(parsed.sourceStatus || {}), cost: 'cached', daily: 'cached', distributions: 'cached' },
-        };
-      }
+      if (hasUsableCostSnapshot(parsed)) return asCachedCostSnapshot(parsed);
       window.sessionStorage.removeItem('genai-admin-cost-snapshot');
       return null;
     } catch { return null; }
   });
   const [costLoading, setCostLoading] = useState(false);
   const [costError, setCostError] = useState(null);
+  const costSnapshotRef = useRef(cost);
   const pollRef = useRef(null);
   const costInFlightRef = useRef(null);
   const costRangeRef = useRef(null);
@@ -153,6 +159,24 @@ const AdminUseCase2 = () => {
     costRequestIdRef.current = requestId;
     setCostLoading(true);
     setCostError(null);
+    const getCachedFallback = (responseData = null) => {
+      const snapshot = costSnapshotRef.current;
+      if (!hasUsableCostSnapshot(snapshot)) return null;
+      const defaultPeriod = defaultCostPeriod();
+      const requestedPeriod = responseData?.period || {
+        startDate: activeRange?.startDate || defaultPeriod.startDate,
+        endDate: activeRange?.endDate || defaultPeriod.endDate,
+      };
+      return snapshot.period?.startDate === requestedPeriod.startDate
+        && snapshot.period?.endDate === requestedPeriod.endDate
+        ? asCachedCostSnapshot(snapshot)
+        : null;
+    };
+    const persistSnapshot = snapshot => {
+      try {
+        if (hasUsableCostSnapshot(snapshot)) window.sessionStorage.setItem('genai-admin-cost-snapshot', JSON.stringify(snapshot));
+      } catch { /* storage optional */ }
+    };
     const request = adminFetch(`/api/admin/cost${params.toString() ? `?${params.toString()}` : ''}`)
       .then(async res => {
         let data = null;
@@ -161,22 +185,42 @@ const AdminUseCase2 = () => {
           const message = data?.error || `Cost API returned HTTP ${res.status}`;
           if (costRequestIdRef.current === requestId) {
             setCostError(message);
-            if (data && data.configured !== undefined) setCost(prev => prev || data);
+            const fallback = getCachedFallback(data);
+            if (fallback) {
+              costSnapshotRef.current = fallback;
+              setCost(fallback);
+              persistSnapshot(fallback);
+            } else if (data && data.configured !== undefined) {
+              costSnapshotRef.current = data;
+              setCost(data);
+              try { window.sessionStorage.removeItem('genai-admin-cost-snapshot'); } catch { /* storage optional */ }
+            }
           }
           return data;
         }
         if (data && costRequestIdRef.current === requestId) {
-          setCost(data);
-          try {
-            if (hasUsableCostSnapshot(data)) window.sessionStorage.setItem('genai-admin-cost-snapshot', JSON.stringify(data));
-            else window.sessionStorage.removeItem('genai-admin-cost-snapshot');
-          } catch { /* storage optional */ }
+          const fallback = hasUsableCostSnapshot(data) ? null : getCachedFallback(data);
+          const nextCost = fallback || data;
+          costSnapshotRef.current = nextCost;
+          setCost(nextCost);
+          if (hasUsableCostSnapshot(nextCost)) persistSnapshot(nextCost);
+          else {
+            try { window.sessionStorage.removeItem('genai-admin-cost-snapshot'); } catch { /* storage optional */ }
+          }
         }
         return data;
       })
       .catch(err => {
         console.error('Error fetching admin cost:', err);
-        if (costRequestIdRef.current === requestId) setCostError(err?.message || 'Unable to load Azure cost data');
+        if (costRequestIdRef.current === requestId) {
+          setCostError(err?.message || 'Unable to load Azure cost data');
+          const fallback = getCachedFallback();
+          if (fallback) {
+            costSnapshotRef.current = fallback;
+            setCost(fallback);
+            persistSnapshot(fallback);
+          }
+        }
         return null;
       })
       .finally(() => {
