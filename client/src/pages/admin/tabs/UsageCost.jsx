@@ -230,6 +230,8 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
   };
 
   const costDataAvailable = !!cost && cost.costAvailable !== false;
+  const costThrottled = !!viewCost.throttled
+    || (viewCost.warnings || []).some(warning => /throttl|429|deferred/i.test(String(warning)));
   const captureTimestamp = viewCost.asOf ? Date.parse(viewCost.asOf) : NaN;
   const capturedAt = Number.isFinite(captureTimestamp) ? new Date(captureTimestamp).toLocaleString() : null;
   const snapshotAgeMinutes = Number.isFinite(captureTimestamp) ? Math.max(0, Math.floor((Date.now() - captureTimestamp) / 60000)) : null;
@@ -238,7 +240,7 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
   const captureStatus = waitingForInitialData
     ? 'WAITING FOR AZURE DATA'
     : !costDataAvailable
-      ? 'AWAITING VALID COST DATA'
+      ? costThrottled ? 'AZURE COST QUERY THROTTLED' : 'AWAITING VALID COST DATA'
       : `${costSourceLabel} · COLLECTED ${snapshotAge || 'just now'}`;
   const groups = (cost?.byResourceGroup?.length ? cost.byResourceGroup : (cost?.resourceGroups || []).map(name => ({ name, amount: null })));
   const services = cost?.byService || [];
@@ -431,7 +433,7 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
     )}
     {(waitingForInitialData || viewCost.costRefreshPending || viewCost.costAvailable === false || viewCost.partial || viewCost.stale || costError) && (() => {
       const warnings = viewCost.warnings || [];
-      const throttled = !!viewCost.throttled || warnings.some(w => /throttl|429|deferred/i.test(String(w)));
+      const throttled = costThrottled;
       const delayedSources = ['daily', 'distributions', 'llmBilling', 'llmTelemetry']
         .filter(source => viewCost.sourceStatus?.[source] && viewCost.sourceStatus[source] !== 'live');
       const primary = waitingForInitialData
@@ -447,7 +449,7 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
         : throttled
         ? (costDataAvailable
           ? `Azure throttled the latest refresh; showing the cost result collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}). The 20-minute snapshot age limit applies; next retry in about ${retryDelayLabel(viewCost.retryAfterSeconds)}.`
-          : `Azure Cost Management throttled the request. Retrying in the background; no recent Azure cost snapshot is available yet.`)
+          : `Azure Cost Management throttled the request. ${viewCost.costRefreshPending ? 'The background refresh is still running.' : 'The completed refresh returned no valid cost result.'} Retrying in about ${retryDelayLabel(viewCost.retryAfterSeconds)}; no recent Azure cost snapshot is available yet. ${costError || warnings[0] || viewCost.error || viewCost.reason || ''}`)
         : (!costDataAvailable
           ? viewCost.costRefreshPending
             ? `No validated Azure cost snapshot is available yet. Azure refresh is still running in the background; no placeholder cost is shown. ${warnings[0] || ''}`
