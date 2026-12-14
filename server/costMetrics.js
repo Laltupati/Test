@@ -51,6 +51,7 @@ const backgroundCostRefreshes = new Map();
 const backgroundCostResults = new Map();
 let costThrottleUntil = 0;
 const costDetailsJobs = new Map();
+const costDetailsCompletedReports = new Map();
 
 function effectiveCacheTtlMs(data) {
   const partialTtl = Math.min(CACHE_TTL_MS, 2 * 60 * 1000);
@@ -111,7 +112,8 @@ function scheduleBackgroundCostRefresh(key, useCases, options) {
         result: {
           configured: result?.configured !== false,
           costAvailable: false,
-          costRefreshPending: false,
+          costRefreshPending: !!result?.costDetailsPending,
+          costDetailsPending: !!result?.costDetailsPending,
           period: result?.period || {
             startDate: options.startDate,
             endDate: options.endDate,
@@ -134,6 +136,7 @@ function scheduleBackgroundCostRefresh(key, useCases, options) {
           configured: true,
           costAvailable: false,
           costRefreshPending: false,
+          costDetailsPending: false,
           period: { startDate: options.startDate, endDate: options.endDate },
           totalCost: null,
           currency: 'USD',
@@ -383,6 +386,29 @@ async function downloadCostDetailsManifest(manifest, resourceGroups, allSubscrip
 
 function costDetailsJobKey(period) { return `${period.startDate}|${period.endDate}`; }
 
+function splitCostPeriodByMonth(period) {
+  const end = new Date(`${period.endDate}T00:00:00Z`);
+  const segments = [];
+  let cursor = new Date(`${period.startDate}T00:00:00Z`);
+  while (cursor <= end) {
+    const monthEnd = new Date(Date.UTC(cursor.getUTCFullYear(), cursor.getUTCMonth() + 1, 0));
+    const segmentEnd = monthEnd < end ? monthEnd : end;
+    segments.push({
+      startDate: cursor.toISOString().slice(0, 10),
+      endDate: segmentEnd.toISOString().slice(0, 10),
+    });
+    cursor = new Date(segmentEnd.getTime() + 86400000);
+  }
+  return segments;
+}
+
+function costDetailsReportCacheKey(period, resourceGroups, allSubscriptionResourceGroups) {
+  const scope = allSubscriptionResourceGroups
+    ? '*'
+    : (resourceGroups || []).map(rgKey).sort().join(',');
+  return `${costDetailsJobKey(period)}|${scope}`;
+}
+
 function costDetailsRetryDelayMs(response) {
   const retryAfterSeconds = Number(response?.headers?.get?.('retry-after'));
   const retryMs = Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
@@ -399,15 +425,14 @@ function scheduleCostDetailsPoll(key, job, response) {
   return { pending: true, retryAfterSeconds: Math.ceil(retryMs / 1000) };
 }
 
-async function tryCostDetailsReportFallback(resourceGroups, period, allSubscriptionResourceGroups = false) {
+async function tryCostDetailsReportMonth(resourceGroups, period, allSubscriptionResourceGroups = false) {
   // Generate Cost Details is the dashboard's report source. The UI serves a
   // recent completed snapshot immediately while this operation refreshes in the background.
-  // It supports up to one month per request; the dashboard's current-month and
-  // custom intra-month ranges therefore work without issuing per-RG fan-out.
+  // Azure accepts one calendar month per report request.
   const start = new Date(`${period.startDate}T00:00:00Z`);
   const end = new Date(`${period.endDate}T00:00:00Z`);
   const sameMonth = start.getUTCFullYear() === end.getUTCFullYear() && start.getUTCMonth() === end.getUTCMonth();
-  if (!sameMonth) return { pending: false, unavailable: true, warning: 'Azure Cost Details fallback supports one calendar month per request; use a range within one month while Cost Query is throttled.' };
+  if (!sameMonth) return { pending: false, unavailable: true, warning: 'Azure Cost Details report requests must cover one calendar month.' };
 
   const key = costDetailsJobKey(period);
   let job = costDetailsJobs.get(key);
@@ -469,6 +494,34 @@ async function tryCostDetailsReportFallback(resourceGroups, period, allSubscript
   const json = await res.json();
   const completed = await handleResult(json);
   return completed || { pending: true, retryAfterSeconds: 15 };
+}
+
+async function tryCostDetailsReportFallback(resourceGroups, period, allSubscriptionResourceGroups = false) {
+  const detailRows = [];
+  for (const segment of splitCostPeriodByMonth(period)) {
+    const cacheKey = costDetailsReportCacheKey(segment, resourceGroups, allSubscriptionResourceGroups);
+    const cached = costDetailsCompletedReports.get(cacheKey);
+    if (cached && Date.now() - cached.at < CACHE_TTL_MS) {
+      detailRows.push(...cached.detailRows);
+      continue;
+    }
+
+    const report = await tryCostDetailsReportMonth(resourceGroups, segment, allSubscriptionResourceGroups);
+    if (!report?.costAvailable) return report;
+    const rows = Array.isArray(report.detailRows) ? report.detailRows : [];
+    costDetailsCompletedReports.set(cacheKey, { at: Date.now(), detailRows: rows });
+    detailRows.push(...rows);
+
+    for (const [key, entry] of costDetailsCompletedReports) {
+      if (Date.now() - entry.at >= CACHE_TTL_MS) costDetailsCompletedReports.delete(key);
+    }
+    while (costDetailsCompletedReports.size > 24) {
+      const oldestKey = [...costDetailsCompletedReports.entries()].sort((a, b) => a[1].at - b[1].at)[0]?.[0];
+      if (!oldestKey) break;
+      costDetailsCompletedReports.delete(oldestKey);
+    }
+  }
+  return aggregateCostDetailsRows(detailRows);
 }
 
 loadPersistentCostCache();
@@ -1031,27 +1084,30 @@ async function loadCostRows(resourceGroups, period, allSubscriptionResourceGroup
   } catch (err) {
     if (isCostThrottleError(err)) {
       warnings.push(cleanAzureError(err));
-      if (err.code === 'COST_THROTTLED') {
-        return {
-          costRows: [], dailyRows: [], totalCost: null, groupTotals: [],
-          source: 'throttled', warnings, throttled: true, costAvailable: false,
-          retryAfterSeconds: Math.max(1, Math.ceil(throttleRemainingMs() / 1000)),
-        };
-      }
       try {
         const fallback = await tryCostDetailsReportFallback(resourceGroups, period, allSubscriptionResourceGroups);
         if (fallback?.costAvailable) {
-          fallback.warnings = [...warnings, 'Interactive Cost Management Query was throttled, so data was loaded from Azure Generate Cost Details Report.'];
+          fallback.warnings = [...warnings, 'Cost Management Query was throttled, so data was loaded from Azure Generate Cost Details Report.'];
           return fallback;
         }
         if (fallback?.pending) {
-          return { costRows: [], dailyRows: [], totalCost: null, groupTotals: [], source: 'cost-details-pending', warnings, throttled: true, costAvailable: false, costDetailsPending: true, retryAfterSeconds: fallback.retryAfterSeconds || 15 };
+          return {
+            costRows: [], dailyRows: [], totalCost: null, groupTotals: [],
+            source: 'cost-details-pending',
+            warnings, throttled: true, costAvailable: false, costDetailsPending: true,
+            retryAfterSeconds: fallback.retryAfterSeconds || 15,
+          };
         }
         if (fallback?.warning) warnings.push(fallback.warning);
       } catch (fallbackErr) {
         warnings.push(`Azure Cost Details fallback unavailable: ${cleanAzureError(fallbackErr)}`);
       }
-      return { costRows: [], dailyRows: [], totalCost: null, groupTotals: [], source: 'throttled', warnings, throttled: true, costAvailable: false };
+      return {
+        costRows: [], dailyRows: [], totalCost: null, groupTotals: [],
+        source: err.code === 'COST_THROTTLED' ? 'throttled' : 'cost-details-unavailable',
+        warnings, throttled: true, costAvailable: false,
+        retryAfterSeconds: throttleRemainingMs() ? Math.ceil(throttleRemainingMs() / 1000) : undefined,
+      };
     }
     if (allSubscriptionResourceGroups) {
       warnings.push(`Subscription-wide Azure Cost query unavailable. Per-resource-group fan-out is intentionally disabled to avoid Cost Management throttling. ${cleanAzureError(err)}`);
@@ -1733,14 +1789,15 @@ async function getCostIntelligence(useCases = [], options = {}) {
         resourceGroupCount: resourceGroups.length,
         allSubscriptionResourceGroups,
         costAvailable: false,
-        costRefreshPending: false,
+        costRefreshPending: !!costLoad.costDetailsPending,
+        costDetailsPending: !!costLoad.costDetailsPending,
         totalCost: null,
         currency: costLoad.currency || 'USD',
         costQuerySource: costLoad.source,
         throttled: !!costLoad.throttled,
         retryAfterSeconds,
         sourceStatus: {
-          cost: 'unavailable',
+          cost: costLoad.costDetailsPending ? 'pending' : 'unavailable',
           daily: 'unavailable',
           distributions: 'unavailable',
           llmBilling: 'unavailable',

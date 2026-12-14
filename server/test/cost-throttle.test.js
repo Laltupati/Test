@@ -29,7 +29,7 @@ test('Azure throttle diagnostics include the response reason and request ID', ()
   assert.match(message, /about 2 minutes/);
 });
 
-test('a local throttle cooldown does not issue a Cost Details fallback request', async () => {
+test('a local throttle cooldown uses the Cost Details fallback instead of returning no data', async () => {
   const start = source.indexOf('async function loadCostRows(');
   const end = source.indexOf('\nasync function queryCostByResource(', start);
   assert.ok(start >= 0 && end > start);
@@ -46,7 +46,10 @@ test('a local throttle cooldown does not issue a Cost Details fallback request',
     throttleRemainingMs: () => 117000,
     tryCostDetailsReportFallback: async () => {
       fallbackCalls += 1;
-      return { costAvailable: true };
+      return {
+        costRows: [], dailyRows: [], groupTotals: [], totalCost: 42,
+        source: 'cost-details-report', costAvailable: true, warnings: [],
+      };
     },
   };
   vm.runInNewContext(`${source.slice(start, end)}\nthis.loadCostRows = loadCostRows;`, sandbox);
@@ -56,10 +59,50 @@ test('a local throttle cooldown does not issue a Cost Details fallback request',
     endDate: '2026-11-30',
   }, true);
 
-  assert.equal(result.source, 'throttled');
-  assert.equal(result.costAvailable, false);
-  assert.equal(result.retryAfterSeconds, 117);
-  assert.equal(fallbackCalls, 0);
+  assert.equal(result.source, 'cost-details-report');
+  assert.equal(result.costAvailable, true);
+  assert.equal(result.totalCost, 42);
+  assert.equal(fallbackCalls, 1);
+});
+
+test('Cost Details fallback splits cross-month ranges and reuses completed month reports', async () => {
+  const helperStart = source.indexOf('function costDetailsJobKey(');
+  const helperEnd = source.indexOf('\nfunction costDetailsRetryDelayMs(', helperStart);
+  const fallbackStart = source.indexOf('async function tryCostDetailsReportFallback(');
+  const fallbackEnd = source.indexOf('\nloadPersistentCostCache();', fallbackStart);
+  assert.ok(helperStart >= 0 && helperEnd > helperStart && fallbackStart >= 0 && fallbackEnd > fallbackStart);
+
+  const requestedMonths = [];
+  const sandbox = {
+    CACHE_TTL_MS: 300000,
+    costDetailsCompletedReports: new Map(),
+    rgKey: value => String(value).toLowerCase(),
+    costDetailsJobKey: period => `${period.startDate}|${period.endDate}`,
+    tryCostDetailsReportMonth: async (_groups, period) => {
+      requestedMonths.push([period.startDate, period.endDate]);
+      return {
+        costAvailable: true,
+        detailRows: [{ date: period.startDate, amount: 1 }],
+      };
+    },
+    aggregateCostDetailsRows: rows => ({ costAvailable: true, detailRows: rows }),
+  };
+  vm.runInNewContext(
+    `${source.slice(helperStart, helperEnd)}\n${source.slice(fallbackStart, fallbackEnd)}\nthis.tryCostDetailsReportFallback = tryCostDetailsReportFallback;`,
+    sandbox,
+  );
+
+  const period = { startDate: '2026-11-01', endDate: '2026-12-14' };
+  const first = await sandbox.tryCostDetailsReportFallback(['rg-a'], period, true);
+  const second = await sandbox.tryCostDetailsReportFallback(['rg-a'], period, true);
+
+  assert.deepEqual(requestedMonths, [
+    ['2026-11-01', '2026-11-30'],
+    ['2026-12-01', '2026-12-14'],
+  ]);
+  assert.equal(first.detailRows.length, 2);
+  assert.equal(second.detailRows.length, 2);
+  assert.equal(requestedMonths.length, 2);
 });
 
 test('LLM meter queries run only when the LLM billing view is requested', async () => {

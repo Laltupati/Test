@@ -19,8 +19,8 @@ test('pending Cost Details reports expire from cache before their next poll', ()
 });
 
 test('an in-progress Cost Details poll reschedules the existing report without starting another', async () => {
-  const start = source.indexOf('function costDetailsJobKey(');
-  const end = source.indexOf('\nloadPersistentCostCache();', start);
+  const start = source.indexOf('function costDetailsRetryDelayMs(');
+  const end = source.indexOf('\nasync function tryCostDetailsReportFallback(', start);
   assert.ok(start >= 0 && end > start);
 
   const period = { startDate: '2026-12-01', endDate: '2026-12-14' };
@@ -47,7 +47,7 @@ test('an in-progress Cost Details poll reschedules the existing report without s
     },
   };
   vm.runInNewContext(
-    `${source.slice(start, end)}\nthis.pollReport = tryCostDetailsReportFallback;`,
+    `${source.slice(start, end)}\nthis.pollReport = tryCostDetailsReportMonth;`,
     sandbox,
   );
 
