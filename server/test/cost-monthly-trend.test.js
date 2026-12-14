@@ -19,6 +19,61 @@ test('default monthly cost trend covers the current and previous five calendar m
   );
 });
 
+test('Azure throttle duration in the response body is respected for chart retries', () => {
+  const start = source.indexOf('function retryDelayMs(');
+  const end = source.indexOf('\nfunction isCostThrottleError(', start);
+  assert.ok(start >= 0 && end > start);
+  const sandbox = { COST_RETRY_BASE_MS: 3000 };
+  vm.runInNewContext(`${source.slice(start, end)}\nthis.getDelay = retryDelayMs;`, sandbox);
+
+  const delay = sandbox.getDelay({ headers: { get: () => null } }, 0, 'Please retry after 10 hour(s) and 13 minute(s) and 17 second(s)');
+
+  assert.equal(delay, (10 * 3600 + 13 * 60 + 17) * 1000);
+});
+
+test('monthly trend uses one grouped Monthly Cost Management query', async () => {
+  const start = source.indexOf('async function querySubscriptionMonthlyTrend(');
+  const end = source.indexOf('\nasync function loadCostRows(', start);
+  assert.ok(start >= 0 && end > start);
+  let queryCount = 0;
+  const columns = ['PreTaxCost', 'Currency', 'UsageDate', 'ResourceGroupName', 'ResourceId', 'ServiceName', 'ResourceLocation'];
+  const columnIndex = name => columns.indexOf(name);
+  const sandbox = {
+    customTimeframe: period => ({ timeframe: 'Custom', timePeriod: period }),
+    resourceGroupFilter: groups => ({ dimensions: { name: 'ResourceGroupName', values: groups } }),
+    subscriptionScope: () => '/subscriptions/test-subscription',
+    costQuery: async (_scope, body) => {
+      queryCount += 1;
+      assert.equal(body.dataset.granularity, 'Monthly');
+      assert.deepEqual(JSON.parse(JSON.stringify(body.dataset.grouping.map(item => item.name))), [
+        'ResourceGroupName', 'ResourceId', 'ServiceName', 'ResourceLocation',
+      ]);
+      return {};
+    },
+    parseCostRows: () => ({
+      columns,
+      idx: columnIndex,
+      costIdx: 0,
+      currencyIdx: 1,
+      rows: [
+        [25, 'USD', '202607', 'rg-a', '/subscriptions/s/resourceGroups/rg-a/providers/Microsoft.Web/sites/site-a', 'Web', 'eastus'],
+      ],
+    }),
+    normalizeCostDate: value => `${String(value).slice(0, 4)}-${String(value).slice(4, 6)}-${String(value).slice(6, 8)}`,
+    rgNameFromResourceId: id => String(id).split('/resourceGroups/')[1]?.split('/')[0] || null,
+    rgKey: value => String(value).toLowerCase(),
+    requiredCostNumber: value => Number(value),
+  };
+  vm.runInNewContext(`${source.slice(start, end)}\nthis.queryMonthly = querySubscriptionMonthlyTrend;`, sandbox);
+
+  const rows = await sandbox.queryMonthly(['rg-a'], { from: '2026-07-01', to: '2026-12-15' }, false);
+
+  assert.equal(queryCount, 1);
+  assert.equal(rows[0].month, '2026-07');
+  assert.equal(rows[0].amount, 25);
+  assert.equal(rows[0].resourceLocation, 'eastus');
+});
+
 test('monthly trend is independent of report date filtering and reuses a fresh result', async () => {
   const start = source.indexOf('async function getMonthlyCostTrend(');
   const end = source.indexOf('\nloadPersistentCostCache();', start);
@@ -36,22 +91,14 @@ test('monthly trend is independent of report date filtering and reuses a fresh r
     parseAppMap: () => ({}),
     resolveResourceGroupScope: async () => ({ resourceGroups: ['rg-a'], allSubscriptionResourceGroups: true }),
     cacheKey: period => `${period.startDate}|${period.endDate}`,
-    tryCostDetailsReportFallback: async (_groups, period) => {
+    querySubscriptionMonthlyTrend: async (_groups, period) => {
       reportCalls += 1;
       assert.equal(period.startDate, '2026-07-01');
       assert.equal(period.endDate, '2026-12-14');
-      return {
-        costAvailable: true,
-        source: 'cost-details-report',
-        currency: 'USD',
-        dailyRows: [
-          { date: '2026-07-12', amount: 3 },
-          { date: '2026-12-14', amount: 8 },
-        ],
-        detailRows: [
-          { date: '2026-07-12', amount: 3, resourceGroup: 'rg-a', serviceName: 'Web', resourceId: '/resource/a', resourceName: 'site-a' },
-        ],
-      };
+      return [
+        { month: '2026-07', amount: 3, resourceGroup: 'rg-a', serviceName: 'Web', resourceId: '/resource/a', resourceName: 'site-a', currency: 'USD' },
+        { month: '2026-12', amount: 8, resourceGroup: 'rg-a', serviceName: 'Web', resourceId: '/resource/a', resourceName: 'site-a', currency: 'USD' },
+      ];
     },
     round2: value => Math.round(value * 100) / 100,
   };

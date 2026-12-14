@@ -209,10 +209,9 @@ function loadPersistentThrottleState() {
     const parsed = JSON.parse(fs.readFileSync(COST_THROTTLE_FILE, 'utf8'));
     const until = Number(parsed?.until || 0);
     if (until > Date.now()) {
-      // Do not let a throttle window written by an older build hold the new
-      // deployment for 30+ minutes. Keep protection, but cap the restored
-      // window to the current configured cooldown.
-      costThrottleUntil = Math.min(until, Date.now() + COST_THROTTLE_COOLDOWN_MS);
+      // Preserve Azure's long Retry-After guidance across restarts without
+      // allowing an invalid persisted value to hold the breaker indefinitely.
+      costThrottleUntil = Math.min(until, Date.now() + Math.max(COST_THROTTLE_COOLDOWN_MS, 24 * 60 * 60 * 1000));
     }
   } catch (err) {
     console.warn('[cost] Unable to read throttle state:', err.message);
@@ -551,38 +550,17 @@ async function getMonthlyCostTrend(useCases = [], now = new Date()) {
   if (cached && Date.now() - cached.at < MAX_STALE_COST_AGE_MS) return cached.result;
   if (monthlyCostTrendRequests.has(key)) return monthlyCostTrendRequests.get(key);
 
-  const request = tryCostDetailsReportFallback(
+  const request = querySubscriptionMonthlyTrend(
     scope.resourceGroups,
     period,
     scope.allSubscriptionResourceGroups,
   ).then(report => {
-    if (report?.pending) {
-      return {
-        configured: true,
-        pending: true,
-        retryAfterSeconds: report.retryAfterSeconds || 15,
-        period: { startDate: period.startDate, endDate: period.endDate },
-      };
-    }
-    if (!report?.costAvailable) {
-      return {
-        configured: true,
-        error: report?.warning || 'Azure Cost Details did not return monthly trend data.',
-        period: { startDate: period.startDate, endDate: period.endDate },
-      };
-    }
-
     const amountsByMonth = new Map();
-    for (const row of report.dailyRows || []) {
-      const month = String(row.date || '').slice(0, 7);
-      if (month) amountsByMonth.set(month, (amountsByMonth.get(month) || 0) + Number(row.amount || 0));
-    }
     const resourceAmounts = new Map();
-    for (const row of report.detailRows || []) {
-      const month = String(row.date || '').slice(0, 7);
-      if (!month) continue;
+    for (const row of report) {
+      amountsByMonth.set(row.month, (amountsByMonth.get(row.month) || 0) + row.amount);
       const dimensions = {
-        month,
+        month: row.month,
         resourceGroup: row.resourceGroup || 'Unassigned',
         serviceName: row.serviceName || 'Unknown',
         resourceLocation: row.resourceLocation || '',
@@ -592,9 +570,10 @@ async function getMonthlyCostTrend(useCases = [], now = new Date()) {
       };
       const dimensionKey = JSON.stringify(Object.values(dimensions));
       const entry = resourceAmounts.get(dimensionKey) || { ...dimensions, amount: 0 };
-      entry.amount += Number(row.amount || 0);
+      entry.amount += row.amount;
       resourceAmounts.set(dimensionKey, entry);
     }
+
     const rows = [];
     for (let month = new Date(`${period.startDate.slice(0, 7)}-01T00:00:00Z`),
       end = new Date(`${period.endDate.slice(0, 7)}-01T00:00:00Z`);
@@ -608,9 +587,9 @@ async function getMonthlyCostTrend(useCases = [], now = new Date()) {
       ready: true,
       rows,
       resourceRows: [...resourceAmounts.values()].map(row => ({ ...row, amount: round2(row.amount) })),
-      currency: report.currency || 'USD',
+      currency: report[0]?.currency || 'USD',
       period: { startDate: period.startDate, endDate: period.endDate },
-      costQuerySource: report.source,
+      costQuerySource: 'subscription-monthly-query',
       asOf: new Date().toISOString(),
     };
     monthlyCostTrendSnapshots.set(key, { at: Date.now(), result });
@@ -618,6 +597,17 @@ async function getMonthlyCostTrend(useCases = [], now = new Date()) {
       if (Date.now() - entry.at >= MAX_STALE_COST_AGE_MS) monthlyCostTrendSnapshots.delete(snapshotKey);
     }
     return result;
+  }).catch(error => {
+    if (isCostThrottleError(error)) {
+      return {
+        configured: true,
+        pending: true,
+        retryAfterSeconds: Math.max(15, Math.ceil(throttleRemainingMs() / 1000)),
+        warning: cleanAzureError(error),
+        period: { startDate: period.startDate, endDate: period.endDate },
+      };
+    }
+    throw error;
   }).finally(() => monthlyCostTrendRequests.delete(key));
   monthlyCostTrendRequests.set(key, request);
   return request;
@@ -762,7 +752,12 @@ async function getArmToken() {
 
 function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
 
-function retryDelayMs(res, attempt) {
+function retryDelayMs(res, attempt, bodyText = '') {
+  const bodyHours = Number(bodyText.match(/(\d+)\s+hour/i)?.[1] || 0);
+  const bodyMinutes = Number(bodyText.match(/(\d+)\s+minute/i)?.[1] || 0);
+  const bodySeconds = Number(bodyText.match(/(\d+)\s+second/i)?.[1] || 0);
+  const bodyDelay = (bodyHours * 3600 + bodyMinutes * 60 + bodySeconds) * 1000;
+  if (bodyDelay > 0) return Math.min(bodyDelay, 24 * 60 * 60 * 1000);
   const retryAfter = Number(res?.headers?.get?.('retry-after'));
   if (Number.isFinite(retryAfter) && retryAfter > 0) return Math.min(retryAfter * 1000, 30000);
   const consumptionRetry = Number(res?.headers?.get?.('x-ms-ratelimit-microsoft.consumption-retry-after'));
@@ -825,14 +820,14 @@ async function fetchAzure(url, options = {}, label = 'Azure API') {
     lastText = await res.text().catch(() => '');
     const retryable = res.status === 429 || res.status === 408 || res.status >= 500;
     if (res.status === 429) {
-      const waitMs = retryDelayMs(res, attempt);
+      const waitMs = retryDelayMs(res, attempt, lastText);
       const err = new Error(`${label} failed: 429 ${lastText.slice(0, 500)}`);
       err.status = 429; err.azureBody = lastText; err.retryAfterMs = waitMs;
       err.azureRequestId = res.headers.get('x-ms-request-id') || res.headers.get('x-ms-correlation-request-id');
       throw err;
     }
     if (!retryable || attempt === COST_RETRY_ATTEMPTS - 1) break;
-    await sleep(retryDelayMs(res, attempt));
+    await sleep(retryDelayMs(res, attempt, lastText));
   }
   const err = new Error(`${label} failed: ${lastStatus} ${lastText.slice(0, 500)}`);
   err.status = lastStatus;
@@ -1131,6 +1126,50 @@ async function querySubscriptionDailySnapshot(resourceGroups, period, allSubscri
     amount: round2(requiredCostNumber(r[costIdx], 'Azure Cost Management')),
     currency: currencyIdx >= 0 ? (r[currencyIdx] || 'USD') : 'USD',
   })).filter(x => x.date && (allSubscriptionResourceGroups || wanted.has(rgKey(x.resourceGroup))));
+}
+
+async function querySubscriptionMonthlyTrend(resourceGroups, period, allSubscriptionResourceGroups = false) {
+  const rgFilter = allSubscriptionResourceGroups ? undefined : resourceGroupFilter(resourceGroups);
+  const body = {
+    type: 'ActualCost',
+    ...customTimeframe(period),
+    dataset: {
+      granularity: 'Monthly',
+      aggregation: { totalCost: { name: 'PreTaxCost', function: 'Sum' } },
+      grouping: [
+        { type: 'Dimension', name: 'ResourceGroupName' },
+        { type: 'Dimension', name: 'ResourceId' },
+        { type: 'Dimension', name: 'ServiceName' },
+        { type: 'Dimension', name: 'ResourceLocation' },
+      ],
+      ...(rgFilter ? { filter: rgFilter } : {}),
+    },
+  };
+  const json = await costQuery(subscriptionScope(), body);
+  const { columns, idx, rows, costIdx, currencyIdx } = parseCostRows(json);
+  const dateColumn = ['UsageDate', 'BillingPeriodStartDate', 'BillingMonth', 'Date'].find(column => columns.includes(column));
+  if (!dateColumn) throw new Error('Azure monthly cost response did not include a month/date column.');
+  const wanted = new Set((resourceGroups || []).map(rgKey));
+  return rows.map(row => {
+    const resourceId = row[idx('ResourceId')] || '';
+    const resourceGroup = row[idx('ResourceGroupName')] || rgNameFromResourceId(resourceId) || 'Unassigned';
+    const rawDate = String(row[idx(dateColumn)] || '').trim();
+    const compactMonth = rawDate.match(/^(\d{4})(\d{2})$/);
+    const month = compactMonth
+      ? `${compactMonth[1]}-${compactMonth[2]}`
+      : normalizeCostDate(rawDate).slice(0, 7);
+    return {
+      month,
+      resourceGroup,
+      resourceId,
+      resourceName: resourceId ? String(resourceId).split('/').pop() : '',
+      serviceName: row[idx('ServiceName')] || 'Unknown',
+      resourceLocation: row[idx('ResourceLocation')] || '',
+      amount: requiredCostNumber(row[costIdx], 'Azure Cost Management'),
+      currency: currencyIdx >= 0 ? (row[currencyIdx] || 'USD') : 'USD',
+    };
+  }).filter(row => /^\d{4}-\d{2}$/.test(row.month)
+    && (allSubscriptionResourceGroups || wanted.has(rgKey(row.resourceGroup))));
 }
 
 async function loadCostRows(resourceGroups, period, allSubscriptionResourceGroups = false, options = {}) {

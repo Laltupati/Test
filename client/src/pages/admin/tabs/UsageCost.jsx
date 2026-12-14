@@ -166,6 +166,7 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
   const [monthlyTrend, setMonthlyTrend] = useState(null);
   const [monthlyTrendLoading, setMonthlyTrendLoading] = useState(true);
   const [monthlyTrendError, setMonthlyTrendError] = useState(null);
+  const [monthlyTrendMessage, setMonthlyTrendMessage] = useState(null);
   const [groupFilter, setGroupFilter] = useState('all');
   const [serviceFilter, setServiceFilter] = useState('all');
   const [regionFilter, setRegionFilter] = useState('all');
@@ -189,20 +190,24 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
         if (result?.ready && Array.isArray(result.rows)) {
           setMonthlyTrend(result);
           setMonthlyTrendError(null);
+          setMonthlyTrendMessage(null);
           setMonthlyTrendLoading(false);
           return;
         }
         if (result?.pending) {
           setMonthlyTrendLoading(true);
-          const delay = Math.min(60000, Math.max(5000, Number(result.retryAfterSeconds || 15) * 1000));
+          setMonthlyTrendMessage(result.warning || 'Collecting monthly Azure cost data…');
+          const delay = Math.min(24 * 60 * 60 * 1000, Math.max(5000, Number(result.retryAfterSeconds || 15) * 1000));
           timer = window.setTimeout(fetchTrend, delay);
           return;
         }
         setMonthlyTrendError(result?.error || 'Azure Cost Details did not return monthly trend data.');
+        setMonthlyTrendMessage(null);
         setMonthlyTrendLoading(false);
       } catch (error) {
         if (!active) return;
         setMonthlyTrendError(error?.message || 'Unable to load the six-month Azure cost trend.');
+        setMonthlyTrendMessage(null);
         setMonthlyTrendLoading(false);
       }
     };
@@ -521,7 +526,7 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
       <div className="uc2-grid resource-grid">
         <Panel title="Monthly Azure Cost Trend" subtitle="Last 6 months • independent of selected date range" className="span-2">{monthlyTrend?.ready
           ? <MonthlyCostChart rows={filteredMonthlyTrend} currency={monthlyTrend.currency || currency}/>
-          : <Empty>{monthlyTrendLoading ? 'Collecting the last 6 months of Azure cost reports…' : (monthlyTrendError || 'Monthly Azure cost trend is unavailable.')}</Empty>}</Panel>
+          : <Empty>{monthlyTrendLoading ? (monthlyTrendMessage || 'Collecting the last 6 months of Azure cost data…') : (monthlyTrendError || 'Monthly Azure cost trend is unavailable.')}</Empty>}</Panel>
         <Panel title="Cost by Service" subtitle="Resource-attributed spend">{costDataAvailable?<Donut rows={filteredServices} total={filteredTotal} currency={currency}/>:<Empty>{waitingForInitialData?'Waiting for Azure Cost Management…':'Cost distribution will appear after the next successful Azure Cost refresh.'}</Empty>}</Panel>
         <Panel title="Cost by Resource Group" subtitle={viewCost.allSubscriptionResourceGroups ? "Actual cost across all subscription resource groups" : "Actual cost grouped by configured resource groups"} className="span-2">{costDataAvailable?<HorizontalBars rows={filteredGroups} currency={currency} maxRows={filteredGroups.length} scrollable/>:<Empty>{waitingForInitialData?'Waiting for Azure Cost Management…':'Resource groups are discovered, but cost values are awaiting Azure Cost Management.'}</Empty>}</Panel>
         <Panel title="Cost by Region" subtitle="Resource-attributed geographic distribution">{costDataAvailable?<Donut rows={filteredRegions} total={filteredTotal} currency={currency} centerLabel="Attributed"/>:<Empty>{waitingForInitialData?'Waiting for Azure Cost Management…':'Region cost distribution is temporarily unavailable.'}</Empty>}</Panel>
