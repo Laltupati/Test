@@ -1453,6 +1453,80 @@ function mergeDailyTrend(rows) {
   return [...map.values()].map(x => ({ ...x, amount: round2(x.amount) })).sort((a, b) => String(a.date).localeCompare(String(b.date)));
 }
 
+function cachePrimaryCostSnapshot(key, period, resourceGroups, allSubscriptionResourceGroups, costLoad) {
+  const costTotal = round2(costLoad.totalCost ?? (costLoad.costRows || []).reduce((sum, row) => sum + Number(row.amount || 0), 0));
+  const currency = costLoad.currency || 'USD';
+  const dailyRows = mergeDailyTrend([costLoad.dailyRows || []]);
+  const dailyByDate = new Map(dailyRows.map(row => [normalizeCostDate(row.date), row]));
+  const dailyCost = [];
+  if (dailyRows.length) {
+    for (let cursor = new Date(`${period.startDate}T00:00:00Z`), end = new Date(`${period.endDate}T00:00:00Z`); cursor <= end; cursor = new Date(cursor.getTime() + 86400000)) {
+      const date = cursor.toISOString().slice(0, 10);
+      dailyCost.push(dailyByDate.get(date) || { date, amount: 0, currency });
+    }
+  }
+  const byResourceGroup = (costLoad.groupTotals || []).map(group => ({
+    name: group.name,
+    amount: round2(group.amount),
+    pct: costTotal ? roundPct(Number(group.amount || 0) / costTotal * 100) : 0,
+  }));
+  const snapshot = {
+    configured: true,
+    period: { startDate: period.startDate, endDate: period.endDate, days: period.days, label: period.label },
+    resourceGroups,
+    resourceGroupCount: resourceGroups.length,
+    allSubscriptionResourceGroups,
+    costAvailable: true,
+    totalCost: costTotal,
+    resourceAttributedCost: null,
+    currency,
+    budget: null,
+    consumedPct: null,
+    status: 'neutral',
+    resourceCount: 0,
+    openAiResourceCount: 0,
+    byResourceGroup,
+    byService: [],
+    byRegion: [],
+    dailyCost,
+    serviceCount: 0,
+    resources: [],
+    resourceCostDetails: [],
+    applications: [],
+    openAiUsage: [],
+    llm: {
+      totalCost: null,
+      costBreakdown: { input: null, output: null, cache: null, other: null },
+      costByModel: [],
+      dailyCost: [],
+      tokenDaily: [],
+      deployments: [],
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      totalTokens: 0,
+      totalRequests: 0,
+      cacheMatchRatePct: null,
+    },
+    asOf: new Date().toISOString(),
+    partial: true,
+    stale: false,
+    costRefreshPending: true,
+    costQuerySource: costLoad.source,
+    sourceStatus: {
+      cost: 'live',
+      daily: dailyRows.length ? 'live' : 'unavailable',
+      distributions: 'pending',
+      llmBilling: 'pending',
+      llmTelemetry: 'pending',
+    },
+    warnings: [...new Set([...(costLoad.warnings || []), 'Azure ActualCost is available; resource inventory and supporting cost breakdowns are still loading.'])],
+  };
+  cache.set(key, { at: Date.now(), data: snapshot });
+  lastSuccessful.set(key, snapshot);
+  persistSuccessfulCostCache(key, snapshot);
+  return snapshot;
+}
+
 async function getCostIntelligence(useCases = [], options = {}) {
   if (!SUBSCRIPTION_ID) return { configured: false, reason: 'AZURE_SUBSCRIPTION_ID is not configured.' };
 
@@ -1462,8 +1536,16 @@ async function getCostIntelligence(useCases = [], options = {}) {
     const refreshKey = `background-query:${period.startDate}|${period.endDate}`;
     if (saved) {
       const ageMs = Date.now() - Date.parse(saved.data.asOf);
-      const refreshDue = options.force || ageMs >= COST_BACKGROUND_REFRESH_AFTER_MS;
-      if (!refreshDue) return { ...saved.data, stale: false, partial: false };
+      const refreshInFlight = backgroundCostRefreshes.has(refreshKey);
+      const refreshDue = options.force || ageMs >= COST_BACKGROUND_REFRESH_AFTER_MS || (saved.data.costRefreshPending && !refreshInFlight);
+      if (!refreshDue) {
+        return {
+          ...saved.data,
+          stale: false,
+          partial: !!saved.data.partial,
+          costRefreshPending: !!saved.data.costRefreshPending,
+        };
+      }
 
       const snapshot = staleCostSnapshot(saved.data);
       snapshot.retryAfterSeconds = 15;
@@ -1541,12 +1623,14 @@ async function getCostIntelligence(useCases = [], options = {}) {
     const resourceInventoryPromise = allSubscriptionResourceGroups
       ? listSubscriptionResources()
       : Promise.allSettled(resourceGroups.map(rg => listResourcesForGroup(rg)));
-    const [costLoad, resourceInventoryResult] = await Promise.all([
-      loadCostRows(resourceGroups, period, allSubscriptionResourceGroups, options),
-      resourceInventoryPromise,
-    ]);
+    const costLoadPromise = loadCostRows(resourceGroups, period, allSubscriptionResourceGroups, options);
+    const costLoad = await costLoadPromise;
     warnings.push(...costLoad.warnings);
     const costAvailable = costSourceAvailable(costLoad);
+    if (options._backgroundRefresh && costAvailable) {
+      cachePrimaryCostSnapshot(key, period, resourceGroups, allSubscriptionResourceGroups, costLoad);
+    }
+    const resourceInventoryResult = await resourceInventoryPromise;
 
     // Meter-level cost is a second Cost Management query. Never issue it while
     // Cost Management is throttled; doing so only extends the 429 window.
