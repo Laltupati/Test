@@ -109,6 +109,41 @@ function severityLabel(severity) {
   return 'Low / Info';
 }
 
+function downloadCompleteLogs(format, app, entries) {
+  if (!entries.length) return;
+
+  const fileName = `${String(app?.id || 'application').replace(/[^a-z0-9-_]/gi, '-')}-azure-errors`;
+  let content;
+  let mimeType;
+  let extension;
+
+  if (format === 'json') {
+    content = JSON.stringify(entries, null, 2);
+    mimeType = 'application/json';
+    extension = 'json';
+  } else {
+    const fields = ['TimeGenerated', 'Source', 'Level', 'Severity', 'Dependency', 'ErrorCategory', 'ResourceName', 'ResourceRole', 'Message', '_ResourceId'];
+    const escapeCell = (value) => {
+      let text = String(value ?? '');
+      if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`;
+      return `"${text.replace(/"/g, '""')}"`;
+    };
+    content = [
+      fields.map(escapeCell).join(','),
+      ...entries.map((entry) => fields.map((field) => escapeCell(entry[field])).join(',')),
+    ].join('\r\n');
+    mimeType = 'text/csv;charset=utf-8';
+    extension = 'csv';
+  }
+
+  const url = URL.createObjectURL(new Blob([content], { type: mimeType }));
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = `${fileName}.${extension}`;
+  anchor.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 function highestSeverity(app, errors = []) {
   // Operational severity represents CURRENT application impact. Historical
   // Log Analytics evidence remains available in Complete Error Logs, but it
@@ -564,10 +599,14 @@ export default function HealthMonitoring({ apps, summary, checkOne, checkingId, 
                 )}
 
                 {!previewMode && selectedErrorCount === 0 && (
-                  <div className="ad-no-errors">
-                    {['inactive'].includes(selectedApp?.status) && selectedApp?.dependencyIncidentLatched
-                      ? '● No new Azure Monitor errors in the current 60-minute window. The unresolved incident evidence above is retained until recovery is verified.'
-                      : '● No Azure Monitor errors detected in the selected time window.'}
+                  <div className={`ad-no-errors${selectedUrgent ? ' neutral' : ''}`}>
+                    {selectedApp?.status === 'stopped'
+                      ? 'No new log entries in this time range. Azure confirms the App Service is stopped.'
+                      : ['inactive'].includes(selectedApp?.status) && selectedApp?.dependencyIncidentLatched
+                        ? 'No new log entries in the last 60 minutes. The unresolved incident above is retained until recovery is verified.'
+                        : selectedUrgent
+                          ? 'No new log entries in this time range. The health issue is based on the monitoring evidence above.'
+                          : 'No Azure Monitor errors detected in the selected time range.'}
                   </div>
                 )}
               </div>
@@ -668,7 +707,11 @@ export default function HealthMonitoring({ apps, summary, checkOne, checkingId, 
             <div className="ad-log-modal-summary">
               <span><strong>{completeLogs.length}</strong> retrieved</span>
               <span><strong>{filteredCompleteLogs.length}</strong> shown</span>
-              <span>Maximum 500 records per query</span>
+              <span>Exports include filtered results from up to 500 retrieved records. Narrow the time range or use Azure Log Analytics for broader searches.</span>
+              <div className="ad-log-export-actions">
+                <button type="button" className="ad-log-export-btn" onClick={() => downloadCompleteLogs('csv', selectedApp, filteredCompleteLogs)} disabled={!filteredCompleteLogs.length || completeLogsLoading}>Export CSV</button>
+                <button type="button" className="ad-log-export-btn" onClick={() => downloadCompleteLogs('json', selectedApp, filteredCompleteLogs)} disabled={!filteredCompleteLogs.length || completeLogsLoading}>Export JSON</button>
+              </div>
             </div>
 
             <div className="ad-log-table-wrap">
@@ -701,7 +744,13 @@ export default function HealthMonitoring({ apps, summary, checkOne, checkingId, 
                         </td>
                         <td>{dependencyFromError(entry) || 'Application'}</td>
                         <td><span className={`ad-log-severity ${String(entry.Level || 'unknown').toLowerCase()}`}>{entry.Level || 'Unknown'}</span></td>
-                        <td className="ad-log-message-cell"><pre>{entry.Message || '—'}</pre></td>
+                        <td className="ad-log-message-cell">
+                          <pre>{entry.Message || '—'}</pre>
+                          <details className="ad-log-record-details">
+                            <summary>Full event record</summary>
+                            <pre>{JSON.stringify(entry, null, 2)}</pre>
+                          </details>
+                        </td>
                       </tr>
                     ))}
                   </tbody>

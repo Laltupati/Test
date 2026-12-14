@@ -2853,6 +2853,67 @@
 .ad-deployment-integration-note { border: 1px solid rgba(218,160,55,.25); border-radius: 10px; background: rgba(218,160,55,.06); padding: 12px; color: var(--text-muted); font-size: 10.5px; line-height: 1.6; }
 .ad-deployment-integration-note strong { color: var(--text-primary); }
 @media (max-width: 1100px) { .ad-deployment-main-grid { grid-template-columns: 1fr; } }
+
+/* Health monitoring detail and log viewer readability */
+.ad-health-detail-panel { padding: 16px; }
+.ad-shell .ad-health-detail-panel { overflow-x: hidden; overflow-y: auto; scrollbar-width: thin; }
+.ad-health-detail-head { gap: 12px; margin-bottom: 14px; }
+.ad-health-detail-head h2 { font-size: 17px; line-height: 1.35; }
+.ad-health-detail-summary { gap: 9px; margin-bottom: 12px; }
+.ad-health-detail-summary > div { min-width: 0; padding: 10px 12px; }
+.ad-health-detail-summary span { font-size: 10px; }
+.ad-health-detail-summary strong { font-size: 12px; overflow-wrap: anywhere; white-space: normal; }
+.ad-azure-section-detail { flex: 0 0 auto; overflow: visible; padding: 14px; }
+.ad-azure-section-detail .ad-azure-section-head { gap: 12px; margin-bottom: 12px; }
+.ad-azure-title { font-size: 12px; }
+.ad-azure-subtitle { font-size: 10px; }
+.ad-severity-metrics-grid { gap: 9px; margin-top: 10px; }
+.ad-severity-metric { min-height: 72px; padding: 11px 12px; }
+.ad-severity-metric-head { font-size: 10px; }
+.ad-severity-metric-state { margin-top: 6px; font-size: 14px; }
+.ad-severity-metric-detail { font-size: 9px; line-height: 1.4; white-space: normal; }
+.ad-azure-overall { gap: 12px; margin-top: 11px; padding: 11px 12px; }
+.ad-azure-overall span { font-size: 10px; }
+.ad-azure-overall strong { font-size: 11px; white-space: normal; overflow-wrap: anywhere; }
+.ad-complete-log-card { min-height: 58px; gap: 11px; margin-top: 11px; padding: 10px 13px; }
+.ad-complete-log-icon { width: 36px; height: 36px; }
+.ad-complete-log-copy strong { font-size: 12px; }
+.ad-complete-log-copy small { margin-top: 3px; font-size: 10px; line-height: 1.4; }
+.ad-dependency-health,
+.ad-owner-notification { margin-top: 10px; padding: 10px 12px; }
+.ad-dependency-health-title { font-size: 11px; }
+.ad-dependency-chip { font-size: 10px; }
+.ad-dependency-note,
+.ad-owner-notification { font-size: 10.5px; line-height: 1.5; }
+.ad-urgent-block-compact { margin-top: 11px; padding: 12px 13px 12px 40px; }
+.ad-urgent-block-compact .ad-urgent-title { font-size: 11px; }
+.ad-urgent-block-compact .ad-urgent-meta,
+.ad-error-scroll .ad-error-time { font-size: 10px; line-height: 1.45; }
+.ad-error-scroll { max-height: 220px; }
+.ad-error-scroll .ad-error-row { padding: 9px 0; }
+.ad-error-scroll .ad-error-message { margin-top: 4px; font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
+.ad-no-errors { margin-top: 11px; padding: 10px 12px; border-radius: 8px; background: rgba(36, 166, 112, .08); font-size: 11px; line-height: 1.5; }
+.ad-no-errors.neutral { color: var(--text-muted); background: var(--surface-2); }
+.ad-shell.ad-dark-health .ad-no-errors.neutral { color: #b6c8dd; background: rgba(117, 145, 178, .10); }
+.ad-log-modal-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; }
+.ad-log-export-actions { display: flex; gap: 8px; margin-left: auto; }
+.ad-log-export-btn { padding: 7px 10px; border: 1px solid var(--border); border-radius: 7px; color: var(--text-primary); background: var(--surface-2); font: inherit; font-size: 10.5px; font-weight: 650; cursor: pointer; }
+.ad-log-export-btn:hover:not(:disabled) { border-color: #4389de; color: #4389de; }
+.ad-log-export-btn:disabled { opacity: .5; cursor: not-allowed; }
+.ad-log-modal-summary { font-size: 10px; line-height: 1.5; }
+.ad-log-modal-summary > span:last-of-type { flex: 1 1 340px; }
+.ad-log-table { font-size: 10.5px; }
+.ad-log-table thead th { padding: 10px; font-size: 9.5px; }
+.ad-log-table td { padding: 10px; }
+.ad-log-message-cell pre { font-size: 10.5px; line-height: 1.5; }
+.ad-log-record-details { margin-top: 8px; }
+.ad-log-record-details summary { color: var(--text-muted); font-size: 10px; cursor: pointer; }
+.ad-log-record-details pre { max-height: 260px; overflow: auto; margin: 7px 0 0; padding: 10px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface-2); color: var(--text-primary); font-size: 10px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 760px) {
+  .ad-health-detail-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ad-severity-metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ad-log-export-actions { width: 100%; margin-left: 0; }
+}
 @media (max-width: 700px) { .ad-deployment-stat-grid { grid-template-columns: 1fr; } .ad-deployment-history-row { flex-wrap: wrap; } .ad-deployment-status-pill { margin-left: 45px; } }
 /* Deployment tab: pipeline feedback, findings and waiver controls. */
 .ad-deployment-stage-done .ad-deployment-stage-number { border-color: rgba(35,166,112,.45); color: #31b77e; background: rgba(35,166,112,.08); }
