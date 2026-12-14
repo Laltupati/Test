@@ -9,8 +9,20 @@ const start = source.indexOf('function normalizePeriod(');
 const end = source.indexOf('\nfunction customTimeframe(', start);
 assert.ok(start >= 0 && end > start);
 
-const sandbox = { startOfCurrentMonthUtc: () => '2026-12-01' };
+const fixedNow = '2026-12-14T12:00:00.000Z';
+const FixedDate = class extends Date {
+  constructor(...args) { super(...(args.length ? args : [fixedNow])); }
+  static now() { return Date.parse(fixedNow); }
+};
+const sandbox = { Date: FixedDate, startOfCurrentMonthUtc: () => '2026-12-01' };
 vm.runInNewContext(`${source.slice(start, end)}\nthis.normalizePeriod = normalizePeriod;`, sandbox);
+
+test('default Azure cost query uses the current month through today', () => {
+  const period = sandbox.normalizePeriod({});
+  assert.equal(period.startDate, '2026-12-01');
+  assert.equal(period.endDate, '2026-12-14');
+  assert.equal(period.days, 14);
+});
 
 test('Azure cost query accepts a 12-month historical range', () => {
   const period = sandbox.normalizePeriod({ start: '2025-12-01', end: '2026-11-30' });

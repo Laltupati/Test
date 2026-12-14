@@ -486,11 +486,10 @@ function startOfCurrentMonthUtc() {
 }
 
 function normalizePeriod(options = {}) {
-  const now = new Date();
-  const defaultEnd = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 0));
-  const defaultStart = new Date(Date.UTC(defaultEnd.getUTCFullYear(), defaultEnd.getUTCMonth() - 11, 1));
-  const startDate = String(options.startDate || options.start || defaultStart.toISOString().slice(0, 10)).slice(0, 10);
-  const endDate = String(options.endDate || options.end || defaultEnd.toISOString().slice(0, 10)).slice(0, 10);
+  const defaultEnd = new Date().toISOString().slice(0, 10);
+  const defaultStart = startOfCurrentMonthUtc();
+  const startDate = String(options.startDate || options.start || defaultStart).slice(0, 10);
+  const endDate = String(options.endDate || options.end || defaultEnd).slice(0, 10);
   const start = new Date(`${startDate}T00:00:00.000Z`);
   const endInclusive = new Date(`${endDate}T00:00:00.000Z`);
   if (Number.isNaN(start.getTime()) || Number.isNaN(endInclusive.getTime())) throw new Error('Invalid cost date range. Use YYYY-MM-DD.');

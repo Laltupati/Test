@@ -16,10 +16,8 @@ const POLL_MS = 20000;
 const MAX_COST_SNAPSHOT_AGE_MS = 20 * 60 * 1000;
 
 const defaultCostPeriod = () => {
-  const now = new Date();
-  const end = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 0));
-  const start = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth() - 11, 1));
-  return { startDate: start.toISOString().slice(0, 10), endDate: end.toISOString().slice(0, 10) };
+  const endDate = new Date().toISOString().slice(0, 10);
+  return { startDate: `${endDate.slice(0, 7)}-01`, endDate };
 };
 
 const hasUsableCostSnapshot = (data) => {
@@ -67,7 +65,10 @@ const AdminUseCase2 = () => {
       const cached = window.sessionStorage.getItem('genai-admin-cost-snapshot');
       if (!cached) return null;
       const parsed = JSON.parse(cached);
-      if (hasUsableCostSnapshot(parsed)) return asCachedCostSnapshot(parsed);
+      const defaultPeriod = defaultCostPeriod();
+      if (hasUsableCostSnapshot(parsed)
+        && parsed.period?.startDate === defaultPeriod.startDate
+        && parsed.period?.endDate === defaultPeriod.endDate) return asCachedCostSnapshot(parsed);
       window.sessionStorage.removeItem('genai-admin-cost-snapshot');
       return null;
     } catch { return null; }

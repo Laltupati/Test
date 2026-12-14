@@ -18,10 +18,8 @@ const retryDelayLabel = (value) => {
 };
 const isoToday = () => new Date().toISOString().slice(0, 10);
 const defaultCostPeriod = () => {
-  const now = new Date();
-  const end = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 0));
-  const start = new Date(Date.UTC(end.getUTCFullYear(), end.getUTCMonth() - 11, 1));
-  return { startDate: start.toISOString().slice(0, 10), endDate: end.toISOString().slice(0, 10) };
+  const endDate = isoToday();
+  return { startDate: `${endDate.slice(0, 7)}-01`, endDate };
 };
 const addUtcDays = (date, days) => {
   const value = new Date(`${date}T00:00:00Z`);
