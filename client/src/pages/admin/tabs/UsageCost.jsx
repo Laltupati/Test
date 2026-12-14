@@ -159,10 +159,13 @@ function downloadText(filename, text, type='text/csv;charset=utf-8') {
 }
 function toCsv(headers, rows) { return [headers, ...rows].map(r=>r.map(csvEscape).join(',')).join('\n'); }
 
-export default function UsageCost({ cost, costLoading = false, costError = null, reloadCost }) {
+export default function UsageCost({ cost, costLoading = false, costError = null, reloadCost, loadMonthlyCostTrend }) {
   const [dashboard, setDashboard] = useState('resource');
   const [startDate, setStartDate] = useState(() => cost?.period?.startDate || defaultCostPeriod().startDate);
   const [endDate, setEndDate] = useState(() => cost?.period?.endDate || defaultCostPeriod().endDate);
+  const [monthlyTrend, setMonthlyTrend] = useState(null);
+  const [monthlyTrendLoading, setMonthlyTrendLoading] = useState(true);
+  const [monthlyTrendError, setMonthlyTrendError] = useState(null);
   const [groupFilter, setGroupFilter] = useState('all');
   const [serviceFilter, setServiceFilter] = useState('all');
   const [regionFilter, setRegionFilter] = useState('all');
@@ -175,6 +178,40 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
     if (cost?.period?.startDate) setStartDate(cost.period.startDate);
     if (cost?.period?.endDate) setEndDate(cost.period.endDate);
   }, [cost?.period?.startDate, cost?.period?.endDate]);
+
+  useEffect(() => {
+    let active = true;
+    let timer;
+    const fetchTrend = async () => {
+      try {
+        const result = await loadMonthlyCostTrend?.();
+        if (!active) return;
+        if (result?.ready && Array.isArray(result.rows)) {
+          setMonthlyTrend(result);
+          setMonthlyTrendError(null);
+          setMonthlyTrendLoading(false);
+          return;
+        }
+        if (result?.pending) {
+          setMonthlyTrendLoading(true);
+          const delay = Math.min(60000, Math.max(5000, Number(result.retryAfterSeconds || 15) * 1000));
+          timer = window.setTimeout(fetchTrend, delay);
+          return;
+        }
+        setMonthlyTrendError(result?.error || 'Azure Cost Details did not return monthly trend data.');
+        setMonthlyTrendLoading(false);
+      } catch (error) {
+        if (!active) return;
+        setMonthlyTrendError(error?.message || 'Unable to load the six-month Azure cost trend.');
+        setMonthlyTrendLoading(false);
+      }
+    };
+    fetchTrend();
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [loadMonthlyCostTrend]);
 
   useEffect(() => {
     if (!(cost?.costDetailsPending || cost?.stale || cost?.partial || cost?.costAvailable === false || costError) || costLoading) return undefined;
@@ -254,6 +291,12 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
   const sourceStatusLabel = status => status === 'cached'
     ? `COLLECTED ${snapshotAge || 'EARLIER'}`
     : String(status || 'unknown').toUpperCase();
+  const monthlyTrendAge = monthlyTrend?.asOf
+    ? Math.max(0, Math.floor((Date.now() - Date.parse(monthlyTrend.asOf)) / 60000))
+    : null;
+  const monthlyTrendStatus = monthlyTrendAge == null
+    ? (monthlyTrendLoading ? 'COLLECTING' : 'UNAVAILABLE')
+    : `COLLECTED ${monthlyTrendAge < 1 ? 'less than 1 minute ago' : `${monthlyTrendAge} minutes ago`}`;
   const groups = (cost?.byResourceGroup?.length ? cost.byResourceGroup : (cost?.resourceGroups || []).map(name => ({ name, amount: null })));
   const services = cost?.byService || [];
   const regions = cost?.byRegion || [];
@@ -291,29 +334,21 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
     if (!hasDashboardFilter) return Number(cost?.totalCost||0);
     return filteredDetails.reduce((sum,r)=>sum+Number(r.cost||0),0);
   },[hasDashboardFilter,cost?.totalCost,filteredDetails]);
-  const filteredDaily = useMemo(()=>{
-    if (!hasDashboardFilter) return cost?.dailyCost||[];
-    const datedDetails = filteredDetails.filter(r => r.usageDate);
-    if (!datedDetails.length) return [];
-    const m=new Map(); datedDetails.forEach(r=>{const d=String(r.usageDate||'').slice(0,10); if(d)m.set(d,(m.get(d)||0)+Number(r.cost||0));});
-    const out=[]; for(let d=new Date(`${startDate}T00:00:00Z`),e=new Date(`${endDate}T00:00:00Z`);d<=e;d=new Date(d.getTime()+86400000)){const k=d.toISOString().slice(0,10);out.push({date:k,amount:m.get(k)||0,currency});} return out;
-  },[hasDashboardFilter,cost?.dailyCost,filteredDetails,startDate,endDate,currency]);
-  const monthlyCostTrend = useMemo(() => {
+  const filteredMonthlyTrend = useMemo(() => {
+    if (!monthlyTrend?.ready || !Array.isArray(monthlyTrend.rows)) return [];
+    if (!hasDashboardFilter || !Array.isArray(monthlyTrend.resourceRows)) return monthlyTrend.rows;
+    const query = search.trim().toLowerCase();
     const amountsByMonth = new Map();
-    filteredDaily.forEach(row => {
-      const month = String(row.date || '').slice(0, 7);
-      if (month) amountsByMonth.set(month, (amountsByMonth.get(month) || 0) + Number(row.amount || 0));
+    monthlyTrend.resourceRows.forEach(row => {
+      const matchesGroup = groupFilter === 'all' || String(row.resourceGroup || '').toLowerCase() === groupFilter.toLowerCase();
+      const matchesService = serviceFilter === 'all' || row.serviceName === serviceFilter;
+      const matchesRegion = regionFilter === 'all' || String(row.resourceLocation || '').toLowerCase() === regionFilter.toLowerCase();
+      const searchable = `${row.resourceName} ${row.resourceId} ${row.resourceGroup} ${row.resourceType} ${row.serviceName} ${row.resourceLocation}`.toLowerCase();
+      if (!matchesGroup || !matchesService || !matchesRegion || (query && !searchable.includes(query))) return;
+      amountsByMonth.set(row.month, (amountsByMonth.get(row.month) || 0) + Number(row.amount || 0));
     });
-    const start = new Date(`${String(startDate).slice(0, 7)}-01T00:00:00Z`);
-    const end = new Date(`${String(endDate).slice(0, 7)}-01T00:00:00Z`);
-    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return [];
-    const rows = [];
-    for (let month = start; month <= end; month = new Date(Date.UTC(month.getUTCFullYear(), month.getUTCMonth() + 1, 1))) {
-      const key = month.toISOString().slice(0, 7);
-      rows.push({ month: key, amount: amountsByMonth.get(key) || 0 });
-    }
-    return rows;
-  }, [filteredDaily, startDate, endDate]);
+    return monthlyTrend.rows.map(row => ({ ...row, amount: amountsByMonth.get(row.month) || 0 }));
+  }, [monthlyTrend, hasDashboardFilter, groupFilter, serviceFilter, regionFilter, search]);
   const aggregateFiltered = (keyFn) => { const m=new Map(); filteredResources.forEach(r=>{const k=keyFn(r)||'Unknown';m.set(k,(m.get(k)||0)+Number(r.cost||0));}); return [...m].map(([name,amount])=>({name,amount})).sort((a,b)=>b.amount-a.amount); };
   const filteredServices = useMemo(()=>hasDashboardFilter?aggregateFiltered(r=>r.serviceName||r.type):services,[hasDashboardFilter,filteredResources,services]);
   const filteredRegions = useMemo(()=>hasDashboardFilter?aggregateFiltered(r=>r.location||'Unknown'):regions,[hasDashboardFilter,filteredResources,regions]);
@@ -445,7 +480,7 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
     )}
     <div className="uc2-meta-row uc2-source-status">
       <span>Cost: <b>{sourceStatusLabel(viewCost.sourceStatus?.cost || (viewCost.stale ? 'cached' : 'unknown'))}</b></span>
-      <span>Monthly trend: <b>{sourceStatusLabel(viewCost.sourceStatus?.daily || 'unknown')}</b></span>
+      <span>Monthly trend: <b>{monthlyTrendStatus}</b></span>
       <span>Distributions: <b>{sourceStatusLabel(viewCost.sourceStatus?.distributions || 'unknown')}</b></span>
       <span>LLM billing: <b>{sourceStatusLabel(viewCost.sourceStatus?.llmBilling || 'unknown')}</b></span>
       <span>LLM telemetry: <b>{sourceStatusLabel(viewCost.sourceStatus?.llmTelemetry || 'unknown')}</b></span>
@@ -484,7 +519,9 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
       <div className="uc2-filterbar"><select value={groupFilter} onChange={e=>setGroupFilter(e.target.value)}><option value="all">All resource groups</option>{groups.map(g=><option key={g.name} value={g.name}>{g.name}</option>)}</select><select value={serviceFilter} onChange={e=>setServiceFilter(e.target.value)}><option value="all">All services</option>{serviceNames.map(s=><option key={s}>{s}</option>)}</select><select value={regionFilter} onChange={e=>setRegionFilter(e.target.value)}><option value="all">All regions</option>{regionNames.map(r=><option key={r}>{r}</option>)}</select><input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search resources…" /></div>
       <div className="uc2-kpis"><Stat label="Actual Azure Cost" value={costDataAvailable?money(filteredTotal,currency):'—'} sub={costDataAvailable?`${viewCost.period?.days||0} day selected period`:waitingForInitialData?'Waiting for Azure Cost Management':'Awaiting valid Azure cost data'} tone="cyan"/><Stat label="Resource-attributed Cost" value={costDataAvailable?money(hasDashboardFilter?filteredTotal:viewCost.resourceAttributedCost,currency):'—'} sub={costDataAvailable?'Cost tied to ResourceId':waitingForInitialData?'Waiting for resource costs':'Awaiting valid Azure cost data'}/><Stat label="Total Resources" value={waitingForInitialData?'—':compact(hasDashboardFilter?filteredResources.length:viewCost.resourceCount)} sub={waitingForInitialData?'Loading ARM inventory':'ARM resource inventory'} tone="blue"/><Stat label="Resource Groups" value={waitingForInitialData?'—':compact(hasDashboardFilter?new Set(filteredResources.map(r=>String(r.resourceGroup||'').toLowerCase()).filter(Boolean)).size:viewCost.resourceGroupCount)} sub={waitingForInitialData?'Loading resource groups':hasDashboardFilter?"Filtered resource groups":(viewCost.allSubscriptionResourceGroups ? "All subscription resource groups" : "Configured cost scopes")} tone="green"/><Stat label="Azure Services" value={waitingForInitialData?'—':compact(hasDashboardFilter?new Set(filteredResources.map(r=>r.serviceName||r.type).filter(Boolean)):serviceCount)} sub={waitingForInitialData?'Loading ARM inventory':'ARM resource inventory'} tone="purple"/></div>
       <div className="uc2-grid resource-grid">
-        <Panel title="Monthly Azure Cost Trend" subtitle="ActualCost by month for the selected period" className="span-2">{costDataAvailable?<MonthlyCostChart rows={monthlyCostTrend} currency={currency}/>:<Empty>{waitingForInitialData?'Waiting for Azure Cost Management…':'Awaiting valid Azure cost data.'}</Empty>}</Panel>
+        <Panel title="Monthly Azure Cost Trend" subtitle="Last 6 months • independent of selected date range" className="span-2">{monthlyTrend?.ready
+          ? <MonthlyCostChart rows={filteredMonthlyTrend} currency={monthlyTrend.currency || currency}/>
+          : <Empty>{monthlyTrendLoading ? 'Collecting the last 6 months of Azure cost reports…' : (monthlyTrendError || 'Monthly Azure cost trend is unavailable.')}</Empty>}</Panel>
         <Panel title="Cost by Service" subtitle="Resource-attributed spend">{costDataAvailable?<Donut rows={filteredServices} total={filteredTotal} currency={currency}/>:<Empty>{waitingForInitialData?'Waiting for Azure Cost Management…':'Cost distribution will appear after the next successful Azure Cost refresh.'}</Empty>}</Panel>
         <Panel title="Cost by Resource Group" subtitle={viewCost.allSubscriptionResourceGroups ? "Actual cost across all subscription resource groups" : "Actual cost grouped by configured resource groups"} className="span-2">{costDataAvailable?<HorizontalBars rows={filteredGroups} currency={currency} maxRows={filteredGroups.length} scrollable/>:<Empty>{waitingForInitialData?'Waiting for Azure Cost Management…':'Resource groups are discovered, but cost values are awaiting Azure Cost Management.'}</Empty>}</Panel>
         <Panel title="Cost by Region" subtitle="Resource-attributed geographic distribution">{costDataAvailable?<Donut rows={filteredRegions} total={filteredTotal} currency={currency} centerLabel="Attributed"/>:<Empty>{waitingForInitialData?'Waiting for Azure Cost Management…':'Region cost distribution is temporarily unavailable.'}</Empty>}</Panel>

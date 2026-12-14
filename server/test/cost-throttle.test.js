@@ -75,6 +75,7 @@ test('Cost Details fallback splits cross-month ranges and reuses completed month
   const requestedMonths = [];
   const sandbox = {
     CACHE_TTL_MS: 300000,
+    MAX_STALE_COST_AGE_MS: 20 * 60 * 1000,
     costDetailsCompletedReports: new Map(),
     rgKey: value => String(value).toLowerCase(),
     costDetailsJobKey: period => `${period.startDate}|${period.endDate}`,

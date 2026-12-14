@@ -52,6 +52,9 @@ const backgroundCostResults = new Map();
 let costThrottleUntil = 0;
 const costDetailsJobs = new Map();
 const costDetailsCompletedReports = new Map();
+const monthlyCostTrendSnapshots = new Map();
+const monthlyCostTrendRequests = new Map();
+const monthlyCostTrendScopes = new Map();
 
 function effectiveCacheTtlMs(data) {
   const partialTtl = Math.min(CACHE_TTL_MS, 2 * 60 * 1000);
@@ -409,6 +412,12 @@ function costDetailsReportCacheKey(period, resourceGroups, allSubscriptionResour
   return `${costDetailsJobKey(period)}|${scope}`;
 }
 
+function defaultMonthlyCostTrendPeriod(now = new Date()) {
+  const endDate = now.toISOString().slice(0, 10);
+  const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 5, 1));
+  return { startDate: start.toISOString().slice(0, 10), endDate };
+}
+
 function costDetailsRetryDelayMs(response) {
   const retryAfterSeconds = Number(response?.headers?.get?.('retry-after'));
   const retryMs = Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
@@ -501,7 +510,7 @@ async function tryCostDetailsReportFallback(resourceGroups, period, allSubscript
   for (const segment of splitCostPeriodByMonth(period)) {
     const cacheKey = costDetailsReportCacheKey(segment, resourceGroups, allSubscriptionResourceGroups);
     const cached = costDetailsCompletedReports.get(cacheKey);
-    if (cached && Date.now() - cached.at < CACHE_TTL_MS) {
+    if (cached && Date.now() - cached.at < MAX_STALE_COST_AGE_MS) {
       detailRows.push(...cached.detailRows);
       continue;
     }
@@ -513,7 +522,7 @@ async function tryCostDetailsReportFallback(resourceGroups, period, allSubscript
     detailRows.push(...rows);
 
     for (const [key, entry] of costDetailsCompletedReports) {
-      if (Date.now() - entry.at >= CACHE_TTL_MS) costDetailsCompletedReports.delete(key);
+      if (Date.now() - entry.at >= MAX_STALE_COST_AGE_MS) costDetailsCompletedReports.delete(key);
     }
     while (costDetailsCompletedReports.size > 24) {
       const oldestKey = [...costDetailsCompletedReports.entries()].sort((a, b) => a[1].at - b[1].at)[0]?.[0];
@@ -522,6 +531,96 @@ async function tryCostDetailsReportFallback(resourceGroups, period, allSubscript
     }
   }
   return aggregateCostDetailsRows(detailRows);
+}
+
+async function getMonthlyCostTrend(useCases = [], now = new Date()) {
+  if (!SUBSCRIPTION_ID) return { configured: false, error: 'AZURE_SUBSCRIPTION_ID is not configured.' };
+  const period = normalizePeriod(defaultMonthlyCostTrendPeriod(now));
+  const scopeKey = INCLUDE_ALL_RESOURCE_GROUPS ? 'subscription' : 'configured';
+  let scope = monthlyCostTrendScopes.get(scopeKey);
+  if (!scope || Date.now() - scope.at >= 5 * 60 * 1000) {
+    scope = { ...(await resolveResourceGroupScope(useCases, parseAppMap())), at: Date.now() };
+    monthlyCostTrendScopes.set(scopeKey, scope);
+  }
+  if (!scope.resourceGroups.length) {
+    return { configured: false, error: 'No Azure resource groups are configured for cost reporting.' };
+  }
+
+  const key = `monthly-trend:${cacheKey(period, scope.resourceGroups)}`;
+  const cached = monthlyCostTrendSnapshots.get(key);
+  if (cached && Date.now() - cached.at < MAX_STALE_COST_AGE_MS) return cached.result;
+  if (monthlyCostTrendRequests.has(key)) return monthlyCostTrendRequests.get(key);
+
+  const request = tryCostDetailsReportFallback(
+    scope.resourceGroups,
+    period,
+    scope.allSubscriptionResourceGroups,
+  ).then(report => {
+    if (report?.pending) {
+      return {
+        configured: true,
+        pending: true,
+        retryAfterSeconds: report.retryAfterSeconds || 15,
+        period: { startDate: period.startDate, endDate: period.endDate },
+      };
+    }
+    if (!report?.costAvailable) {
+      return {
+        configured: true,
+        error: report?.warning || 'Azure Cost Details did not return monthly trend data.',
+        period: { startDate: period.startDate, endDate: period.endDate },
+      };
+    }
+
+    const amountsByMonth = new Map();
+    for (const row of report.dailyRows || []) {
+      const month = String(row.date || '').slice(0, 7);
+      if (month) amountsByMonth.set(month, (amountsByMonth.get(month) || 0) + Number(row.amount || 0));
+    }
+    const resourceAmounts = new Map();
+    for (const row of report.detailRows || []) {
+      const month = String(row.date || '').slice(0, 7);
+      if (!month) continue;
+      const dimensions = {
+        month,
+        resourceGroup: row.resourceGroup || 'Unassigned',
+        serviceName: row.serviceName || 'Unknown',
+        resourceLocation: row.resourceLocation || '',
+        resourceId: row.resourceId || '',
+        resourceName: row.resourceName || '',
+        resourceType: row.resourceType || '',
+      };
+      const dimensionKey = JSON.stringify(Object.values(dimensions));
+      const entry = resourceAmounts.get(dimensionKey) || { ...dimensions, amount: 0 };
+      entry.amount += Number(row.amount || 0);
+      resourceAmounts.set(dimensionKey, entry);
+    }
+    const rows = [];
+    for (let month = new Date(`${period.startDate.slice(0, 7)}-01T00:00:00Z`),
+      end = new Date(`${period.endDate.slice(0, 7)}-01T00:00:00Z`);
+      month <= end;
+      month = new Date(Date.UTC(month.getUTCFullYear(), month.getUTCMonth() + 1, 1))) {
+      const keyMonth = month.toISOString().slice(0, 7);
+      rows.push({ month: keyMonth, amount: round2(amountsByMonth.get(keyMonth) || 0) });
+    }
+    const result = {
+      configured: true,
+      ready: true,
+      rows,
+      resourceRows: [...resourceAmounts.values()].map(row => ({ ...row, amount: round2(row.amount) })),
+      currency: report.currency || 'USD',
+      period: { startDate: period.startDate, endDate: period.endDate },
+      costQuerySource: report.source,
+      asOf: new Date().toISOString(),
+    };
+    monthlyCostTrendSnapshots.set(key, { at: Date.now(), result });
+    for (const [snapshotKey, entry] of monthlyCostTrendSnapshots) {
+      if (Date.now() - entry.at >= MAX_STALE_COST_AGE_MS) monthlyCostTrendSnapshots.delete(snapshotKey);
+    }
+    return result;
+  }).finally(() => monthlyCostTrendRequests.delete(key));
+  monthlyCostTrendRequests.set(key, request);
+  return request;
 }
 
 loadPersistentCostCache();
@@ -2263,4 +2362,4 @@ async function getCostIntelligence(useCases = [], options = {}) {
 async function getCostSummary(options = {}) { return getCostIntelligence([], options); }
 function clearCache() { cache.clear(); }
 
-module.exports = { getCostSummary, getCostIntelligence, clearCache };
+module.exports = { getCostSummary, getCostIntelligence, getMonthlyCostTrend, clearCache };

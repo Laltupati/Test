@@ -237,6 +237,14 @@ const AdminUseCase2 = () => {
     return request;
   }, [adminFetch]);
 
+  const loadMonthlyCostTrend = useCallback(async () => {
+    const response = await adminFetch('/api/admin/cost/monthly-trend');
+    let data = null;
+    try { data = await response.json(); } catch { throw new Error(`Cost trend API returned an invalid response (HTTP ${response.status})`); }
+    if (!response.ok) throw new Error(data?.error || `Cost trend API returned HTTP ${response.status}`);
+    return data;
+  }, [adminFetch]);
+
   const loadAppErrors = useCallback(() => {
     return adminFetch('/api/admin/logs/errors?minutes=60')
       .then(res => (res.ok ? res.json() : null))
@@ -364,7 +372,7 @@ const AdminUseCase2 = () => {
   const highCount = incidents.filter((i) => i.level === 'stopped' || i.level === 'notify_sent').length;
   const warningCount = incidents.filter((i) => ['auto_fix', 'notify_pending', 'notify_suppressed'].includes(i.level)).length;
 
-  const tabProps = { apps, summary, incidents, checkOne, checkAll, checkingId, checkingAll, onOpenApp, onNavigate: setActiveTab, cost, costLoading, costError, reloadCost: loadCost, loadAppErrors, loadCompleteAppErrors, notificationConfig };
+  const tabProps = { apps, summary, incidents, checkOne, checkAll, checkingId, checkingAll, onOpenApp, onNavigate: setActiveTab, cost, costLoading, costError, reloadCost: loadCost, loadMonthlyCostTrend, loadAppErrors, loadCompleteAppErrors, notificationConfig };
 
   // Overview, Health & Monitoring, and Usage & Cost are live operational
   // pages. Only sections that are still demonstration pages retain the preview banner.
