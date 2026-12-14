@@ -56,6 +56,7 @@ function effectiveCacheTtlMs(data) {
     const retryMs = Math.max(1000, Number(data.retryAfterSeconds || 15) * 1000 - 1000);
     return Math.min(partialTtl, retryMs);
   }
+  if (data?.costAvailable === false) return Math.min(partialTtl, 5 * 1000);
   return data?.partial || data?.stale ? partialTtl : CACHE_TTL_MS;
 }
 
@@ -64,12 +65,7 @@ function hasUsableCostSnapshot(data, now = Date.now()) {
   const capturedAt = Date.parse(data.asOf || '');
   if (!Number.isFinite(capturedAt) || now - capturedAt < 0 || now - capturedAt > MAX_STALE_COST_AGE_MS) return false;
   const hasTotal = data.totalCost != null && Number.isFinite(Number(data.totalCost));
-  const hasDaily = Array.isArray(data.dailyCost) && data.dailyCost.length > 0;
-  const hasService = Array.isArray(data.byService) && data.byService.length > 0;
-  const hasRegion = Array.isArray(data.byRegion) && data.byRegion.length > 0;
-  // Persistent cache is used as the stable dashboard fallback, so only accept
-  // snapshots that can render the complete resource-cost dashboard.
-  return hasTotal && hasDaily && hasService && hasRegion;
+  return hasTotal;
 }
 
 function scheduleBackgroundCostRefresh(key, useCases, options) {
@@ -82,9 +78,11 @@ function scheduleBackgroundCostRefresh(key, useCases, options) {
 }
 
 function staleCostSnapshot(data) {
-  const retryAfterSeconds = throttleRemainingMs()
-    ? Math.ceil(throttleRemainingMs() / 1000)
-    : 2;
+  const retryAfterSeconds = data.costDetailsPending
+    ? Math.max(5, Number(data.retryAfterSeconds || 15))
+    : throttleRemainingMs()
+      ? Math.ceil(throttleRemainingMs() / 1000)
+      : 2;
   return {
     ...data,
     stale: true,
@@ -1440,26 +1438,6 @@ async function getCostIntelligence(useCases = [], options = {}) {
   }
   if (!options._backgroundRefresh && cached?.data && !cached.data.stale && Date.now() - cached.at < effectiveCacheTtl) return cached.data;
 
-  // A manual Refresh must not hammer an already-throttled Cost Management API.
-  // Prefer the last good snapshot until the cooldown expires, even when force=1.
-  if (throttleRemainingMs() > 0) {
-    const storedPrior = lastSuccessful.get(key);
-    const prior = hasUsableCostSnapshot(storedPrior) ? storedPrior : (hasUsableCostSnapshot(cached?.data) ? cached.data : null);
-    if (prior) return {
-      ...prior,
-      costAvailable: true,
-      stale: true,
-      partial: true,
-      throttled: true,
-      retryAfterSeconds: Math.ceil(throttleRemainingMs() / 1000),
-      lastAttemptAt: new Date().toISOString(),
-      warnings: [...new Set([cleanAzureError({ status: 429, code: 'COST_THROTTLED' }), ...(prior.warnings || []).filter(w => !/429|throttl|deferred/i.test(String(w)))])],
-    };
-    // No successful Query snapshot exists. Continue into the normal loader so
-    // it can use the asynchronous Generate Cost Details Report fallback even
-    // while the interactive Query endpoint remains in its 429 cooldown.
-  }
-
   try {
     const warnings = [];
     // ARM inventory can load in parallel because it uses a different API/quota.
@@ -1814,6 +1792,8 @@ async function getCostIntelligence(useCases = [], options = {}) {
       warnings.push(`Azure actual cost (${fmtMoney(totalCost, currency)}) differs from resource-attributed cost (${fmtMoney(resourceAttributedCost, currency)}). The difference can be credits, refunds, taxes, marketplace or other charges without a ResourceId.`);
     }
 
+    const hasFreshActualCost = costAvailable && totalCost != null;
+    const currentCoreComplete = hasFreshActualCost && dailyCost.length > 0 && byService.length > 0 && byRegion.length > 0;
     const result = {
       configured: true,
       period: { startDate: period.startDate, endDate: period.endDate, days: period.days, label: period.label },
@@ -1845,7 +1825,7 @@ async function getCostIntelligence(useCases = [], options = {}) {
         totalRequests: openAiUsage.reduce((s, u) => s + Number(u.requests || 0), 0),
         cacheMatchRatePct: (() => { const vals = openAiUsage.map(u => u.cacheMatchRatePct).filter(v => v != null); return vals.length ? roundPct(vals.reduce((s, v) => s + Number(v), 0) / vals.length) : null; })(),
       },
-      asOf: new Date().toISOString(), partial: !costAvailable, stale: false,
+      asOf: new Date().toISOString(), partial: !currentCoreComplete, stale: false,
       sourceStatus: {
         cost: costAvailable ? 'live' : 'unavailable',
         daily: dailyCost.length ? 'live' : (costAvailable ? 'deferred' : 'unavailable'),
@@ -1866,25 +1846,21 @@ async function getCostIntelligence(useCases = [], options = {}) {
         'No end-user identity or user-level token data is collected or displayed.',
       ],
     };
-    // Do not replace a complete resource-cost snapshot with a half-refreshed one.
-    // Azure Cost Management can throttle the supplementary daily/detail query
-    // after the total query succeeds; that previously made charts disappear and
-    // caused LIVE/PARTIAL/CACHED to oscillate on each refresh. Keep the last
-    // complete resource snapshot until a new complete one is available, while
-    // still carrying forward fresh Azure Monitor LLM telemetry.
+    // Keep the last validated cost snapshot when Azure returns no fresh ActualCost
+    // total. A new total is used immediately even if supporting charts are deferred.
     const storedPriorComplete = lastSuccessful.get(key);
-    const priorComplete = hasUsableCostSnapshot(storedPriorComplete) ? storedPriorComplete : null;
-    const currentCoreComplete = result.costAvailable && result.totalCost != null && result.dailyCost?.length && result.byService?.length && result.byRegion?.length;
-    if (!currentCoreComplete && priorComplete) {
+    const priorSnapshot = hasUsableCostSnapshot(storedPriorComplete) ? storedPriorComplete : null;
+    if (!hasFreshActualCost && priorSnapshot) {
       const stable = {
-        ...priorComplete,
-        llm: { ...priorComplete.llm, tokenDaily: result.llm?.tokenDaily || priorComplete.llm?.tokenDaily || [], deployments: result.llm?.deployments || priorComplete.llm?.deployments || [], totalInputTokens: result.llm?.totalInputTokens ?? priorComplete.llm?.totalInputTokens, totalOutputTokens: result.llm?.totalOutputTokens ?? priorComplete.llm?.totalOutputTokens, totalTokens: result.llm?.totalTokens ?? priorComplete.llm?.totalTokens, totalRequests: result.llm?.totalRequests ?? priorComplete.llm?.totalRequests, cacheMatchRatePct: result.llm?.cacheMatchRatePct ?? priorComplete.llm?.cacheMatchRatePct },
+        ...priorSnapshot,
+        llm: { ...priorSnapshot.llm, tokenDaily: result.llm?.tokenDaily || priorSnapshot.llm?.tokenDaily || [], deployments: result.llm?.deployments || priorSnapshot.llm?.deployments || [], totalInputTokens: result.llm?.totalInputTokens ?? priorSnapshot.llm?.totalInputTokens, totalOutputTokens: result.llm?.totalOutputTokens ?? priorSnapshot.llm?.totalOutputTokens, totalTokens: result.llm?.totalTokens ?? priorSnapshot.llm?.totalTokens, totalRequests: result.llm?.totalRequests ?? priorSnapshot.llm?.totalRequests, cacheMatchRatePct: result.llm?.cacheMatchRatePct ?? priorSnapshot.llm?.cacheMatchRatePct },
         stale: true,
         partial: false,
         throttled: !!costLoad.throttled || throttleRemainingMs() > 0,
         retryAfterSeconds: costLoad.retryAfterSeconds || (throttleRemainingMs() ? Math.ceil(throttleRemainingMs()/1000) : 0),
+        costDetailsPending: !!costLoad.costDetailsPending,
         lastAttemptAt: new Date().toISOString(),
-        sourceStatus: { ...(priorComplete.sourceStatus || {}), cost: 'cached', daily: 'cached', distributions: 'cached', llmTelemetry: (result.llm?.tokenDaily?.length || result.llm?.deployments?.length) ? 'live' : (priorComplete.sourceStatus?.llmTelemetry || 'unavailable') },
+        sourceStatus: { ...(priorSnapshot.sourceStatus || {}), cost: 'cached', daily: 'cached', distributions: 'cached', llmTelemetry: (result.llm?.tokenDaily?.length || result.llm?.deployments?.length) ? 'live' : (priorSnapshot.sourceStatus?.llmTelemetry || 'unavailable') },
         warnings: [...new Set(warnings)],
       };
       cache.set(key, { at: Date.now(), data: stable });
@@ -1892,7 +1868,7 @@ async function getCostIntelligence(useCases = [], options = {}) {
     }
 
     cache.set(key, { at: Date.now(), data: result });
-    const completeCoreSnapshot = currentCoreComplete;
+    const completeCoreSnapshot = hasFreshActualCost;
     if (completeCoreSnapshot) {
       lastSuccessful.set(key, result);
       persistSuccessfulCostCache(key, result);

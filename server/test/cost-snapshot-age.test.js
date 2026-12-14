@@ -29,10 +29,12 @@ test('only complete Azure cost snapshots captured within the last 20 minutes are
   };
 
   assert.equal(sandbox.isUsable(snapshot, now), true);
+  assert.equal(sandbox.isUsable({ ...snapshot, dailyCost: [], byService: [], byRegion: [] }, now), true);
   assert.equal(sandbox.isUsable({ ...snapshot, asOf: new Date(now - 20 * 60 * 1000 - 1).toISOString() }, now), false);
   assert.equal(sandbox.isUsable({ ...snapshot, asOf: undefined }, now), false);
   const delayed = sandbox.markStale(snapshot);
   assert.equal(delayed.stale, true);
   assert.equal(delayed.retryAfterSeconds, 2);
   assert.equal(delayed.sourceStatus.cost, 'cached');
+  assert.equal(sandbox.markStale({ ...snapshot, costDetailsPending: true, retryAfterSeconds: 15 }).retryAfterSeconds, 15);
 });

@@ -115,7 +115,7 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
   }, [cost?.period?.startDate, cost?.period?.endDate]);
 
   useEffect(() => {
-    if (!(cost?.costDetailsPending || cost?.stale || cost?.costAvailable === false || costError) || costLoading) return undefined;
+    if (!(cost?.costDetailsPending || cost?.stale || cost?.partial || cost?.costAvailable === false || costError) || costLoading) return undefined;
     const requestedDelay = Number(cost.retryAfterSeconds || (cost.costDetailsPending ? 15 : cost.stale ? 2 : 5)) * 1000;
     const delay = cost.costDetailsPending
       ? Math.min(60000, Math.max(5000, requestedDelay))
@@ -124,7 +124,7 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
       reloadCost?.({ startDate: cost.period?.startDate || startDate, endDate: cost.period?.endDate || endDate, force: false });
     }, delay);
     return () => window.clearTimeout(timer);
-  }, [cost?.costDetailsPending, cost?.stale, cost?.costAvailable, cost?.retryAfterSeconds, cost?.lastAttemptAt, cost?.period?.startDate, cost?.period?.endDate, costError, costLoading, reloadCost, startDate, endDate]);
+  }, [cost?.costDetailsPending, cost?.stale, cost?.partial, cost?.costAvailable, cost?.retryAfterSeconds, cost?.lastAttemptAt, cost?.period?.startDate, cost?.period?.endDate, costError, costLoading, reloadCost, startDate, endDate]);
 
   const refresh = (force=true) => reloadCost?.({ startDate, endDate, force });
   const apply = () => {
@@ -347,6 +347,8 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
       const capturedAt = viewCost.asOf ? new Date(viewCost.asOf).toLocaleString() : null;
       const snapshotAgeMinutes = viewCost.asOf ? Math.max(0, Math.floor((Date.now() - Date.parse(viewCost.asOf)) / 60000)) : null;
       const snapshotAge = snapshotAgeMinutes == null ? '' : snapshotAgeMinutes < 1 ? 'less than 1 minute old' : `about ${snapshotAgeMinutes} minutes old`;
+      const delayedSources = ['daily', 'distributions', 'llmBilling', 'llmTelemetry']
+        .filter(source => viewCost.sourceStatus?.[source] && viewCost.sourceStatus[source] !== 'live');
       const primary = waitingForInitialData
         ? 'Live capture in progress. The dashboard is requesting current Azure data and will immediately show a saved snapshot if available (up to 20 minutes old).'
         : viewCost.costDetailsPending
@@ -355,6 +357,8 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
         ? `Live capture in progress. Displaying the latest validated Azure snapshot${capturedAt ? ` captured ${capturedAt} (${snapshotAge})` : ''}; snapshots older than 20 minutes are not displayed. The dashboard will refresh automatically.`
         : costError && costDataAvailable
         ? `Live capture in progress. The latest refresh failed; displaying the most recent validated Azure snapshot${capturedAt ? ` captured ${capturedAt} (${snapshotAge})` : ''}. Snapshots older than 20 minutes are not displayed.`
+        : viewCost.partial && costDataAvailable && viewCost.sourceStatus?.cost === 'live'
+        ? `Live Azure ActualCost is available${capturedAt ? ` (captured ${capturedAt})` : ''}.${delayedSources.length ? ` Still refreshing: ${delayedSources.join(', ')}.` : ''} The dashboard will update these supporting sources automatically.`
         : throttled
         ? (costDataAvailable
           ? `Live capture in progress. Showing the latest validated Azure snapshot${capturedAt ? ` captured ${capturedAt} (${snapshotAge})` : ''}; snapshots older than 20 minutes are not displayed.`
