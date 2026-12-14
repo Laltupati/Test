@@ -1178,7 +1178,9 @@ app.get('/api/admin/cost', requireEntraAuth, async (req, res) => {
     const endDate = req.query.end || req.query.endDate || undefined;
     const forceText = String(req.query.force || '').toLowerCase();
     const force = forceText === '1' || forceText === 'true';
-    res.json(await costMetrics.getCostIntelligence(useCases, { startDate, endDate, force, backgroundCostRefreshOnly: true }));
+    const includeLlmBillingText = String(req.query.includeLlmBilling || '').toLowerCase();
+    const includeLlmBilling = includeLlmBillingText === '1' || includeLlmBillingText === 'true';
+    res.json(await costMetrics.getCostIntelligence(useCases, { startDate, endDate, force, includeLlmBilling, backgroundCostRefreshOnly: true }));
   } catch (error) {
     res.status(500).json({ configured: true, error: error.message });
   }

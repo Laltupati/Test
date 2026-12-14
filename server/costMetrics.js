@@ -1211,6 +1211,16 @@ async function querySubscriptionLlmMeterCost(resourceGroups, period, allSubscrip
   }).filter(x => x.date);
 }
 
+async function loadLlmMeterRows(resourceGroups, period, allSubscriptionResourceGroups, costLoad, options = {}) {
+  const rows = Array.isArray(costLoad.detailRows) ? costLoad.detailRows.map(r => ({
+    date: r.date, resourceId: r.resourceId, resourceGroup: r.resourceGroup, meter: r.meter,
+    amount: r.amount, currency: r.currency, serviceName: r.serviceName, resourceType: r.resourceType,
+  })) : [];
+  if (rows.length || !options.includeLlmBilling || costLoad.throttled || throttleRemainingMs() > 0) return rows;
+  await sleep(750);
+  return querySubscriptionLlmMeterCost(resourceGroups, period, allSubscriptionResourceGroups);
+}
+
 function mergeMetricResponses(...responses) {
   const values = [];
   let unavailable = true;
@@ -1750,18 +1760,12 @@ async function getCostIntelligence(useCases = [], options = {}) {
 
     // Meter-level cost is a second Cost Management query. Never issue it while
     // Cost Management is throttled; doing so only extends the 429 window.
-    let llmMeterRows = Array.isArray(costLoad.detailRows) ? costLoad.detailRows.map(r => ({
-      date: r.date, resourceId: r.resourceId, resourceGroup: r.resourceGroup, meter: r.meter,
-      amount: r.amount, currency: r.currency, serviceName: r.serviceName, resourceType: r.resourceType,
-    })) : [];
-    if (!llmMeterRows.length && !costLoad.throttled && throttleRemainingMs() === 0) {
-      try {
-        await sleep(750); // small spacing between Cost Management requests
-        llmMeterRows = await querySubscriptionLlmMeterCost(resourceGroups, period, allSubscriptionResourceGroups);
-      } catch (err) {
-        if (isCostThrottleError(err)) warnings.push(cleanAzureError(err));
-        else warnings.push(`LLM billed-cost detail unavailable: ${cleanAzureError(err)}`);
-      }
+    let llmMeterRows = [];
+    try {
+      llmMeterRows = await loadLlmMeterRows(resourceGroups, period, allSubscriptionResourceGroups, costLoad, options);
+    } catch (err) {
+      if (isCostThrottleError(err)) warnings.push(cleanAzureError(err));
+      else warnings.push(`LLM billed-cost detail unavailable: ${cleanAzureError(err)}`);
     }
 
     const resourcesByGroup = new Map(resourceGroups.map(rg => [rg, []]));
@@ -2031,6 +2035,7 @@ async function getCostIntelligence(useCases = [], options = {}) {
       };
     }).sort((a,b)=>String(a.usageDate).localeCompare(String(b.usageDate)) || String(a.applicationName).localeCompare(String(b.applicationName)) || String(a.model).localeCompare(String(b.model)));
     const totalLlmCost = round2(Object.values(llmCostBreakdown).reduce((s, v) => s + Number(v || 0), 0) || openAiUsage.reduce((s, u) => s + Number(u.cost || 0), 0));
+    const llmBillingStatus = llmMeterRows.length ? 'live' : options.includeLlmBilling ? 'unavailable' : 'on-demand';
 
     const applicationRows = useCases.map(app => {
       const resourceNames = configuredResourceNames(app.id, appMap);
@@ -2125,7 +2130,7 @@ async function getCostIntelligence(useCases = [], options = {}) {
         cost: costAvailable ? 'live' : 'unavailable',
         daily: dailyCost.length ? 'live' : (costAvailable ? 'deferred' : 'unavailable'),
         distributions: (byService.length || byRegion.length || byResourceGroup.length) ? 'live' : (costAvailable ? 'deferred' : 'unavailable'),
-        llmBilling: llmBilledRows.length ? 'live' : (costAvailable ? 'unavailable' : 'deferred'),
+        llmBilling: costAvailable ? llmBillingStatus : 'deferred',
         llmTelemetry: tokenDaily.length || deploymentRows.length ? 'live' : 'unavailable',
       },
       costQuerySource: costLoad.source, warnings: [...new Set(warnings)],

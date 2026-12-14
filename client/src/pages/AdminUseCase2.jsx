@@ -155,6 +155,7 @@ const AdminUseCase2 = () => {
     if (activeRange?.startDate) params.set('start', activeRange.startDate);
     if (activeRange?.endDate) params.set('end', activeRange.endDate);
     if (options?.force) params.set('force', '1');
+    if (options?.includeLlmBilling) params.set('includeLlmBilling', '1');
     const requestKey = params.toString() || 'default';
 
     // De-duplicate only the same date-range request. A newly applied custom

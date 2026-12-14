@@ -61,3 +61,28 @@ test('a local throttle cooldown does not issue a Cost Details fallback request',
   assert.equal(result.retryAfterSeconds, 117);
   assert.equal(fallbackCalls, 0);
 });
+
+test('LLM meter queries run only when the LLM billing view is requested', async () => {
+  const start = source.indexOf('async function loadLlmMeterRows(');
+  const end = source.indexOf('\nfunction mergeMetricResponses(', start);
+  assert.ok(start >= 0 && end > start);
+  let queryCalls = 0;
+  const sandbox = {
+    sleep: async () => {},
+    throttleRemainingMs: () => 0,
+    querySubscriptionLlmMeterCost: async () => {
+      queryCalls += 1;
+      return [{ meter: 'token-meter' }];
+    },
+  };
+  vm.runInNewContext(`${source.slice(start, end)}\nthis.loadLlmMeterRows = loadLlmMeterRows;`, sandbox);
+
+  const costLoad = { detailRows: [], throttled: false };
+  const period = { startDate: '2026-12-01', endDate: '2026-12-14' };
+  const resourceViewRows = await sandbox.loadLlmMeterRows([], period, false, costLoad, {});
+  const llmViewRows = await sandbox.loadLlmMeterRows([], period, false, costLoad, { includeLlmBilling: true });
+
+  assert.equal(resourceViewRows.length, 0);
+  assert.equal(llmViewRows.length, 1);
+  assert.equal(queryCalls, 1);
+});

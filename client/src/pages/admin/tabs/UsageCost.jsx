@@ -183,15 +183,26 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
       ? Math.min(60000, Math.max(5000, requestedDelay))
       : Math.min(5 * 60 * 1000, Math.max(1000, requestedDelay));
     const timer = window.setTimeout(() => {
-      reloadCost?.({ startDate: cost.period?.startDate || startDate, endDate: cost.period?.endDate || endDate, force: false });
+      reloadCost?.({
+        startDate: cost.period?.startDate || startDate,
+        endDate: cost.period?.endDate || endDate,
+        force: false,
+        includeLlmBilling: dashboard === 'llm',
+      });
     }, delay);
     return () => window.clearTimeout(timer);
-  }, [cost?.costDetailsPending, cost?.stale, cost?.partial, cost?.costAvailable, cost?.retryAfterSeconds, cost?.lastAttemptAt, cost?.period?.startDate, cost?.period?.endDate, costError, costLoading, reloadCost, startDate, endDate]);
+  }, [cost?.costDetailsPending, cost?.stale, cost?.partial, cost?.costAvailable, cost?.retryAfterSeconds, cost?.lastAttemptAt, cost?.period?.startDate, cost?.period?.endDate, costError, costLoading, reloadCost, startDate, endDate, dashboard]);
 
-  const refresh = (force=true) => reloadCost?.({ startDate, endDate, force });
+  const refresh = (force=true) => reloadCost?.({ startDate, endDate, force, includeLlmBilling: dashboard === 'llm' });
   const apply = () => {
     if (!isWithinCostRangeLimit(startDate, endDate)) return;
-    reloadCost?.({ startDate, endDate, force: true });
+    reloadCost?.({ startDate, endDate, force: true, includeLlmBilling: dashboard === 'llm' });
+  };
+  const selectDashboard = next => {
+    setDashboard(next);
+    if (next === 'llm' && cost?.sourceStatus?.llmBilling !== 'live') {
+      reloadCost?.({ startDate, endDate, force: true, includeLlmBilling: true });
+    }
   };
   const earliestStartDate = endDate ? addUtcDays(endDate, -365) : undefined;
   const latestEndDate = startDate
@@ -467,7 +478,7 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
       return <div className={`uc2-warning ${throttled?'uc2-warning-compact':''}`}><b>{waitingForInitialData?'Loading Azure data:':throttled?'Azure cost data status:':'Data quality notice:'}</b> {primary}{nonThrottleWarnings.length>0 && <details><summary>Other details</summary><ul>{nonThrottleWarnings.slice(0,6).map((w,i)=><li key={i}>{w}</li>)}</ul></details>}</div>;
     })()}
 
-    <div className="uc2-tabs"><button className={dashboard==='resource'?'active':''} onClick={()=>setDashboard('resource')}>Resource Cost Dashboard</button><button className={dashboard==='llm'?'active':''} onClick={()=>setDashboard('llm')}>LLM Token & Cost Dashboard</button></div>
+    <div className="uc2-tabs"><button className={dashboard==='resource'?'active':''} onClick={()=>selectDashboard('resource')}>Resource Cost Dashboard</button><button className={dashboard==='llm'?'active':''} onClick={()=>selectDashboard('llm')}>LLM Token & Cost Dashboard</button></div>
 
     {dashboard==='resource' ? <>
       <div className="uc2-filterbar"><select value={groupFilter} onChange={e=>setGroupFilter(e.target.value)}><option value="all">All resource groups</option>{groups.map(g=><option key={g.name} value={g.name}>{g.name}</option>)}</select><select value={serviceFilter} onChange={e=>setServiceFilter(e.target.value)}><option value="all">All services</option>{serviceNames.map(s=><option key={s}>{s}</option>)}</select><select value={regionFilter} onChange={e=>setRegionFilter(e.target.value)}><option value="all">All regions</option>{regionNames.map(r=><option key={r}>{r}</option>)}</select><input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search resources…" /></div>
