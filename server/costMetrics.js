@@ -48,6 +48,15 @@ const lastSuccessful = new Map();
 let costThrottleUntil = 0;
 const costDetailsJobs = new Map();
 
+function effectiveCacheTtlMs(data) {
+  const partialTtl = Math.min(CACHE_TTL_MS, 2 * 60 * 1000);
+  if (data?.costDetailsPending) {
+    const retryMs = Math.max(1000, Number(data.retryAfterSeconds || 15) * 1000 - 1000);
+    return Math.min(partialTtl, retryMs);
+  }
+  return data?.partial || data?.stale ? partialTtl : CACHE_TTL_MS;
+}
+
 function hasUsableCostSnapshot(data) {
   if (!data || data.configured === false || data.costAvailable === false) return false;
   const hasTotal = data.totalCost != null && Number.isFinite(Number(data.totalCost));
@@ -268,6 +277,22 @@ async function downloadCostDetailsManifest(manifest, resourceGroups, allSubscrip
 
 function costDetailsJobKey(period) { return `${period.startDate}|${period.endDate}`; }
 
+function costDetailsRetryDelayMs(response) {
+  const retryAfterSeconds = Number(response?.headers?.get?.('retry-after'));
+  const retryMs = Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
+    ? retryAfterSeconds * 1000
+    : COST_DETAILS_POLL_MIN_MS;
+  return Math.max(COST_DETAILS_POLL_MIN_MS, retryMs);
+}
+
+function scheduleCostDetailsPoll(key, job, response) {
+  const retryMs = costDetailsRetryDelayMs(response);
+  const nextJob = { ...job, nextPollAt: Date.now() + retryMs, updatedAt: new Date().toISOString() };
+  costDetailsJobs.set(key, nextJob);
+  persistCostDetailsState();
+  return { pending: true, retryAfterSeconds: Math.ceil(retryMs / 1000) };
+}
+
 async function tryCostDetailsReportFallback(resourceGroups, period, allSubscriptionResourceGroups = false) {
   // Generate Cost Details is Microsoft's supported detailed-cost API and is
   // used as a fallback when the interactive Query endpoint is throttled.
@@ -285,7 +310,10 @@ async function tryCostDetailsReportFallback(resourceGroups, period, allSubscript
 
   const handleResult = async (json) => {
     if (json?.status === 'NoDataFound') return aggregateCostDetailsRows([]);
-    if (json?.status === 'Failed') throw new Error('Azure Cost Details report generation failed.');
+    if (json?.status === 'Failed') {
+      costDetailsJobs.delete(key); persistCostDetailsState();
+      throw new Error('Azure Cost Details report generation failed.');
+    }
     if (json?.manifest) {
       const data = await downloadCostDetailsManifest(json.manifest, resourceGroups, allSubscriptionResourceGroups);
       costDetailsJobs.delete(key); persistCostDetailsState();
@@ -299,19 +327,23 @@ async function tryCostDetailsReportFallback(resourceGroups, period, allSubscript
       return { pending: true, retryAfterSeconds: Math.max(5, Math.ceil((job.nextPollAt - Date.now()) / 1000)) };
     }
     const res = await fetch(job.location, { headers: { Authorization: `Bearer ${token}` } });
-    if (res.status === 202) {
-      const retry = Math.max(COST_DETAILS_POLL_MIN_MS, Number(res.headers.get('retry-after') || 15) * 1000);
-      job = { ...job, nextPollAt: Date.now() + retry, updatedAt: new Date().toISOString() };
-      costDetailsJobs.set(key, job); persistCostDetailsState();
-      return { pending: true, retryAfterSeconds: Math.ceil(retry / 1000) };
+    if (res.status === 404 || res.status === 410) {
+      costDetailsJobs.delete(key); persistCostDetailsState();
+      job = null;
+    } else {
+      if (res.status === 202) return scheduleCostDetailsPoll(key, job, res);
+      if (!res.ok) {
+        const txt = await res.text().catch(() => '');
+        throw new Error(`Azure Cost Details polling failed: HTTP ${res.status} ${txt.slice(0, 240)}`);
+      }
+      if (res.status === 204) return scheduleCostDetailsPoll(key, job, res);
+      const json = await res.json();
+      const completed = await handleResult(json);
+      if (completed) return completed;
+      // A successful poll may still report InProgress/Queued without a manifest.
+      // Keep polling the existing operation instead of creating duplicate reports.
+      return scheduleCostDetailsPoll(key, job, res);
     }
-    if (!res.ok) {
-      const txt = await res.text().catch(() => '');
-      throw new Error(`Azure Cost Details polling failed: HTTP ${res.status} ${txt.slice(0, 240)}`);
-    }
-    const json = await res.json();
-    const completed = await handleResult(json);
-    if (completed) return completed;
   }
 
   const url = `https://management.azure.com${subscriptionScope()}/providers/Microsoft.CostManagement/generateCostDetailsReport?api-version=${COST_DETAILS_API_VERSION}`;
@@ -321,11 +353,8 @@ async function tryCostDetailsReportFallback(resourceGroups, period, allSubscript
   });
   if (res.status === 202) {
     const location = res.headers.get('location');
-    const retry = Math.max(COST_DETAILS_POLL_MIN_MS, Number(res.headers.get('retry-after') || 15) * 1000);
     if (!location) throw new Error('Azure Cost Details accepted the report request but returned no polling location.');
-    costDetailsJobs.set(key, { location, nextPollAt: Date.now() + retry, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() });
-    persistCostDetailsState();
-    return { pending: true, retryAfterSeconds: Math.ceil(retry / 1000) };
+    return scheduleCostDetailsPoll(key, { location, createdAt: new Date().toISOString() }, res);
   }
   if (!res.ok) {
     const txt = await res.text().catch(() => '');
@@ -1362,7 +1391,7 @@ async function getCostIntelligence(useCases = [], options = {}) {
 
   const key = cacheKey(period, resourceGroups);
   const cached = cache.get(key);
-  const effectiveCacheTtl = cached?.data?.partial || cached?.data?.stale ? Math.min(CACHE_TTL_MS, 2 * 60 * 1000) : CACHE_TTL_MS;
+  const effectiveCacheTtl = effectiveCacheTtlMs(cached?.data);
   if (!options.force && cached?.data && Date.now() - cached.at < effectiveCacheTtl) return cached.data;
 
   // A manual Refresh must not hammer an already-throttled Cost Management API.

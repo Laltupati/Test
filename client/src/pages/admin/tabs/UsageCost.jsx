@@ -12,6 +12,10 @@ const compact = (value) => {
   return Math.round(n).toLocaleString();
 };
 const pct = (value) => value == null ? '—' : `${Number(value).toFixed(1)}%`;
+const retryDelayLabel = (value) => {
+  const seconds = Math.max(1, Number(value) || 15);
+  return seconds < 60 ? `${seconds} seconds` : `${Math.ceil(seconds / 60)} minute${Math.ceil(seconds / 60) === 1 ? '' : 's'}`;
+};
 const isoToday = () => new Date().toISOString().slice(0, 10);
 const monthStart = () => `${new Date().getUTCFullYear()}-${String(new Date().getUTCMonth() + 1).padStart(2, '0')}-01`;
 const fmtDate = (raw) => {
@@ -127,8 +131,33 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
 
   const real = !!cost?.configured && (Array.isArray(cost?.resources) || Array.isArray(cost?.dailyCost));
   const currency = cost?.currency || 'USD';
+  const waitingForInitialData = !cost && !costError;
+  const viewCost = cost || {
+    period: { startDate, endDate, days: 0 },
+    resourceCount: 0,
+    resourceGroupCount: 0,
+    allSubscriptionResourceGroups: false,
+    resourceAttributedCost: null,
+    sourceStatus: {
+      cost: waitingForInitialData ? 'loading' : 'unavailable',
+      daily: waitingForInitialData ? 'loading' : 'unavailable',
+      distributions: waitingForInitialData ? 'loading' : 'unavailable',
+      llmBilling: waitingForInitialData ? 'loading' : 'unavailable',
+      llmTelemetry: waitingForInitialData ? 'loading' : 'unavailable',
+    },
+    warnings: [],
+    resources: [],
+    byResourceGroup: [],
+    resourceGroups: [],
+    byService: [],
+    byRegion: [],
+    resourceCostDetails: [],
+    llm: {},
+    applications: [],
+    openAiUsage: [],
+  };
 
-  const costDataAvailable = cost?.costAvailable !== false;
+  const costDataAvailable = !!cost && cost.costAvailable !== false;
   const groups = (cost?.byResourceGroup?.length ? cost.byResourceGroup : (cost?.resourceGroups || []).map(name => ({ name, amount: null })));
   const services = cost?.byService || [];
   const regions = cost?.byRegion || [];
@@ -138,7 +167,7 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
   const llm = cost?.llm || {};
   const deployments = llm.deployments || [];
   const openAiUsage = cost?.openAiUsage || [];
-  const llmMetricsAvailable = openAiUsage.some(x => !x.metricsUnavailable);
+  const llmMetricsAvailable = cost?.sourceStatus?.llmTelemetry === 'live' || openAiUsage.some(x => !x.metricsUnavailable) || deployments.length > 0 || (llm.tokenDaily || []).length > 0;
   const llmCostDetails = llm.costDetails || [];
   const llmBillingAvailable = cost?.sourceStatus?.llmBilling === 'live' || llmCostDetails.length > 0;
 
@@ -282,8 +311,7 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
     }
   };
 
-  if (!cost && costLoading) return <div className="uc2-page"><div className="uc2-loading"><strong>Loading Azure Cost Analysis and Azure Monitor metrics…</strong><span /></div></div>;
-  if (!real) return <div className="uc2-page"><div className="ad-page-header"><div><h1 className="ad-page-title">Usage & Cost</h1><p className="ad-page-subtitle">Azure Cost Analysis + Azure OpenAI monitoring</p></div></div><div className="uc-config-card uc-graf-config"><div className="uc-config-icon">$</div><div><h2>Azure Cost Intelligence is not available yet</h2><p>{costError || cost?.error || cost?.reason || 'Verify the subscription ID, monitored resource groups and managed identity permissions.'}</p></div></div></div>;
+  if (!real && !costLoading && (cost || costError)) return <div className="uc2-page"><div className="ad-page-header"><div><h1 className="ad-page-title">Usage & Cost</h1><p className="ad-page-subtitle">Azure Cost Analysis + Azure OpenAI monitoring</p></div></div><div className="uc-config-card uc-graf-config"><div className="uc-config-icon">$</div><div><h2>Azure Cost Intelligence is not available yet</h2><p>{costError || cost?.error || cost?.reason || 'Verify the subscription ID, monitored resource groups and managed identity permissions.'}</p></div></div></div>;
 
   return <div className="uc2-page">
     <div className="uc2-toolbar">
@@ -297,53 +325,55 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
       </div>
     </div>
 
-    <div className="uc2-meta-row"><span className={`uc2-live ${!costDataAvailable?'partial':cost.stale?'stale':''}`}><i />{!costDataAvailable?'COST DATA DEFERRED':cost.stale?'CACHED AZURE COST':'LIVE AZURE COST'}</span><span>Selected period: <b>{cost.period?.startDate} → {cost.period?.endDate}</b></span><span>Updated: <b>{cost.asOf?new Date(cost.asOf).toLocaleString():'—'}</b></span><span>Source: <b>{cost.costQuerySource==='cost-details-report'?'Azure Cost Details ActualCost + Azure Monitor':'Azure Cost Management ActualCost + Azure Monitor'}</b></span></div>
+    <div className="uc2-meta-row"><span className={`uc2-live ${waitingForInitialData || !costDataAvailable?'partial':viewCost.stale?'stale':''}`}><i />{waitingForInitialData?'LOADING AZURE DATA':!costDataAvailable?'COST DATA DEFERRED':viewCost.stale?'CACHED AZURE COST':'LIVE AZURE COST'}</span><span>Selected period: <b>{viewCost.period?.startDate || startDate} → {viewCost.period?.endDate || endDate}</b></span><span>Updated: <b>{viewCost.asOf?new Date(viewCost.asOf).toLocaleString():'—'}</b></span><span>Source: <b>{viewCost.costQuerySource==='cost-details-report'?'Azure Cost Details ActualCost + Azure Monitor':'Azure Cost Management ActualCost + Azure Monitor'}</b></span></div>
     <div className="uc2-meta-row uc2-source-status">
-      <span>Cost: <b>{String(cost.sourceStatus?.cost|| (cost.stale?'cached':'live')).toUpperCase()}</b></span>
-      <span>Daily trend: <b>{String(cost.sourceStatus?.daily||'unknown').toUpperCase()}</b></span>
-      <span>Distributions: <b>{String(cost.sourceStatus?.distributions||'unknown').toUpperCase()}</b></span>
-      <span>LLM billing: <b>{String(cost.sourceStatus?.llmBilling||'unknown').toUpperCase()}</b></span>
-      <span>LLM telemetry: <b>{String(cost.sourceStatus?.llmTelemetry||'unknown').toUpperCase()}</b></span>
+      <span>Cost: <b>{String(viewCost.sourceStatus?.cost || (viewCost.stale?'cached':'unknown')).toUpperCase()}</b></span>
+      <span>Daily trend: <b>{String(viewCost.sourceStatus?.daily||'unknown').toUpperCase()}</b></span>
+      <span>Distributions: <b>{String(viewCost.sourceStatus?.distributions||'unknown').toUpperCase()}</b></span>
+      <span>LLM billing: <b>{String(viewCost.sourceStatus?.llmBilling||'unknown').toUpperCase()}</b></span>
+      <span>LLM telemetry: <b>{String(viewCost.sourceStatus?.llmTelemetry||'unknown').toUpperCase()}</b></span>
     </div>
-    {(cost.partial || cost.stale || costError) && (() => {
-      const warnings = cost.warnings || [];
-      const throttled = !!cost.throttled || warnings.some(w => /throttl|429|deferred/i.test(String(w)));
-      const primary = cost.costDetailsPending
-        ? `Azure Cost Query is throttled, so the server is generating an Azure Cost Details report automatically. This page will retry the report in about ${Math.max(1, Math.ceil(Number(cost.retryAfterSeconds || 15)/60))} min; no manual refresh is required.`
+    {(waitingForInitialData || viewCost.partial || viewCost.stale || costError) && (() => {
+      const warnings = viewCost.warnings || [];
+      const throttled = !!viewCost.throttled || warnings.some(w => /throttl|429|deferred/i.test(String(w)));
+      const primary = waitingForInitialData
+        ? 'Loading the Azure resource inventory and monitoring metrics. Cost Management can take longer; this dashboard will fill in as live data arrives.'
+        : viewCost.costDetailsPending
+        ? `Azure Cost Management is throttled. The server is generating or waiting for the Azure Cost Details report and will check again in about ${retryDelayLabel(viewCost.retryAfterSeconds)}; no manual refresh is needed.`
         : throttled
         ? (costDataAvailable
-          ? `Azure Cost Management refresh is deferred. Showing the latest successful cost snapshot${cost.retryAfterSeconds ? `; next server retry in about ${Math.max(1, Math.ceil(cost.retryAfterSeconds/60))} min.` : '.'}`
+          ? `Azure Cost Management refresh is deferred. Showing the latest successful cost snapshot${viewCost.retryAfterSeconds ? `; next server retry in about ${retryDelayLabel(viewCost.retryAfterSeconds)}.` : '.'}`
           : `Azure Cost Management is temporarily throttled. The server will use the Cost Details report fallback; resource inventory and Azure Monitor token telemetry can still be current.`)
         : (costError || warnings[0] || 'Some Azure data is temporarily unavailable.');
       const nonThrottleWarnings = warnings.filter(w => !/throttl|429|deferred/i.test(String(w)));
-      return <div className={`uc2-warning ${throttled?'uc2-warning-compact':''}`}><b>{throttled?'Azure cost data status:':'Data quality notice:'}</b> {primary}{nonThrottleWarnings.length>0 && <details><summary>Other details</summary><ul>{nonThrottleWarnings.slice(0,6).map((w,i)=><li key={i}>{w}</li>)}</ul></details>}</div>;
+      return <div className={`uc2-warning ${throttled?'uc2-warning-compact':''}`}><b>{waitingForInitialData?'Loading Azure data:':throttled?'Azure cost data status:':'Data quality notice:'}</b> {primary}{nonThrottleWarnings.length>0 && <details><summary>Other details</summary><ul>{nonThrottleWarnings.slice(0,6).map((w,i)=><li key={i}>{w}</li>)}</ul></details>}</div>;
     })()}
 
     <div className="uc2-tabs"><button className={dashboard==='resource'?'active':''} onClick={()=>setDashboard('resource')}>Resource Cost Dashboard</button><button className={dashboard==='llm'?'active':''} onClick={()=>setDashboard('llm')}>LLM Token & Cost Dashboard</button></div>
 
     {dashboard==='resource' ? <>
       <div className="uc2-filterbar"><select value={groupFilter} onChange={e=>setGroupFilter(e.target.value)}><option value="all">All resource groups</option>{groups.map(g=><option key={g.name} value={g.name}>{g.name}</option>)}</select><select value={serviceFilter} onChange={e=>setServiceFilter(e.target.value)}><option value="all">All services</option>{serviceNames.map(s=><option key={s}>{s}</option>)}</select><select value={regionFilter} onChange={e=>setRegionFilter(e.target.value)}><option value="all">All regions</option>{regionNames.map(r=><option key={r}>{r}</option>)}</select><input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search resources…" /></div>
-      <div className="uc2-kpis"><Stat label="Actual Azure Cost" value={costDataAvailable?money(filteredTotal,currency):'—'} sub={costDataAvailable?`${cost.period?.days||0} day selected period`:'Waiting for Azure Cost Management'} tone="cyan"/><Stat label="Resource-attributed Cost" value={costDataAvailable?money(hasDashboardFilter?filteredTotal:cost.resourceAttributedCost,currency):'—'} sub={costDataAvailable?'Cost tied to ResourceId':'Cost temporarily unavailable'}/><Stat label="Total Resources" value={compact(hasDashboardFilter?filteredResources.length:cost.resourceCount)} sub="ARM resource inventory" tone="blue"/><Stat label="Resource Groups" value={compact(hasDashboardFilter?new Set(filteredResources.map(r=>String(r.resourceGroup||'').toLowerCase()).filter(Boolean)).size:cost.resourceGroupCount)} sub={hasDashboardFilter?"Filtered resource groups":(cost.allSubscriptionResourceGroups ? "All subscription resource groups" : "Configured cost scopes")} tone="green"/><Stat label="Azure Services" value={compact(hasDashboardFilter?new Set(filteredResources.map(r=>r.serviceName||r.type).filter(Boolean)).size:serviceCount)} sub="Services in ARM inventory" tone="purple"/></div>
+      <div className="uc2-kpis"><Stat label="Actual Azure Cost" value={costDataAvailable?money(filteredTotal,currency):'—'} sub={costDataAvailable?`${viewCost.period?.days||0} day selected period`:waitingForInitialData?'Waiting for Azure Cost Management':'Cost temporarily unavailable'} tone="cyan"/><Stat label="Resource-attributed Cost" value={costDataAvailable?money(hasDashboardFilter?filteredTotal:viewCost.resourceAttributedCost,currency):'—'} sub={costDataAvailable?'Cost tied to ResourceId':waitingForInitialData?'Waiting for resource costs':'Cost temporarily unavailable'}/><Stat label="Total Resources" value={waitingForInitialData?'—':compact(hasDashboardFilter?filteredResources.length:viewCost.resourceCount)} sub={waitingForInitialData?'Loading ARM inventory':'ARM resource inventory'} tone="blue"/><Stat label="Resource Groups" value={waitingForInitialData?'—':compact(hasDashboardFilter?new Set(filteredResources.map(r=>String(r.resourceGroup||'').toLowerCase()).filter(Boolean)).size:viewCost.resourceGroupCount)} sub={waitingForInitialData?'Loading resource groups':hasDashboardFilter?"Filtered resource groups":(viewCost.allSubscriptionResourceGroups ? "All subscription resource groups" : "Configured cost scopes")} tone="green"/><Stat label="Azure Services" value={waitingForInitialData?'—':compact(hasDashboardFilter?new Set(filteredResources.map(r=>r.serviceName||r.type).filter(Boolean)):serviceCount)} sub={waitingForInitialData?'Loading ARM inventory':'Services in ARM inventory'} tone="purple"/></div>
       <div className="uc2-grid resource-grid">
-        <Panel title="Daily Azure Cost Trend" subtitle="ActualCost from Azure Cost Management" className="span-2">{costDataAvailable?<LineChart rows={filteredDaily} series={[{key:'amount',label:'Actual cost'}]} currency={currency}/>:<Empty>Azure Cost Management is temporarily unavailable. No zero-cost assumption is being made.</Empty>}</Panel>
-        <Panel title="Cost by Service" subtitle="Resource-attributed spend">{costDataAvailable?<Donut rows={filteredServices} total={filteredTotal} currency={currency} centerLabel="Attributed"/>:<Empty>Cost distribution will appear after the next successful Azure Cost refresh.</Empty>}</Panel>
-        <Panel title="Cost by Resource Group" subtitle={cost.allSubscriptionResourceGroups ? "Actual cost across all subscription resource groups" : "Actual cost grouped by configured resource groups"} className="span-2">{costDataAvailable?<HorizontalBars rows={filteredGroups} currency={currency} maxRows={filteredGroups.length} scrollable/>:<Empty>Resource groups are discovered, but cost values are awaiting Azure Cost Management.</Empty>}</Panel>
-        <Panel title="Cost by Region" subtitle="Resource-attributed geographic distribution">{costDataAvailable?<Donut rows={filteredRegions} total={filteredTotal} currency={currency} centerLabel="Attributed"/>:<Empty>Region cost distribution is temporarily unavailable.</Empty>}</Panel>
-        <Panel title="Top Resources by Cost" subtitle={`${filteredResources.length} resources in current filters`} className="span-3" right={<button className="uc2-link" onClick={()=>exportData('resource')}>Export CSV</button>}><div className="uc2-table-wrap"><table className="uc2-table"><thead><tr><th>Resource</th><th>Resource Group</th><th>Service</th><th>Resource Type</th><th>Region</th><th>Tier</th><th>Actual Cost</th></tr></thead><tbody>{filteredResources.length?filteredResources.map(r=><tr key={r.id}><td><b>{r.name}</b></td><td>{r.resourceGroup||'—'}</td><td>{r.serviceName||'—'}</td><td>{r.type||'—'}</td><td>{r.location||'—'}</td><td>{r.sku||'—'}</td><td className="money"><b>{costDataAvailable?money(r.cost,currency):'—'}</b></td></tr>):<tr><td colSpan="7"><Empty>No resources match the current filters.</Empty></td></tr>}</tbody></table></div></Panel>
+        <Panel title="Daily Azure Cost Trend" subtitle="ActualCost from Azure Cost Management" className="span-2">{costDataAvailable?<LineChart rows={filteredDaily} series={[{key:'amount',label:'Actual cost'}]} currency={currency}/>:<Empty>{waitingForInitialData?'Waiting for Azure Cost Management…':'Azure Cost Management is temporarily unavailable. No zero-cost assumption is being made.'}</Empty>}</Panel>
+        <Panel title="Cost by Service" subtitle="Resource-attributed spend">{costDataAvailable?<Donut rows={filteredServices} total={filteredTotal} currency={currency}/>:<Empty>{waitingForInitialData?'Waiting for Azure Cost Management…':'Cost distribution will appear after the next successful Azure Cost refresh.'}</Empty>}</Panel>
+        <Panel title="Cost by Resource Group" subtitle={viewCost.allSubscriptionResourceGroups ? "Actual cost across all subscription resource groups" : "Actual cost grouped by configured resource groups"} className="span-2">{costDataAvailable?<HorizontalBars rows={filteredGroups} currency={currency} maxRows={filteredGroups.length} scrollable/>:<Empty>{waitingForInitialData?'Waiting for Azure Cost Management…':'Resource groups are discovered, but cost values are awaiting Azure Cost Management.'}</Empty>}</Panel>
+        <Panel title="Cost by Region" subtitle="Resource-attributed geographic distribution">{costDataAvailable?<Donut rows={filteredRegions} total={filteredTotal} currency={currency} centerLabel="Attributed"/>:<Empty>{waitingForInitialData?'Waiting for Azure Cost Management…':'Region cost distribution is temporarily unavailable.'}</Empty>}</Panel>
+        <Panel title="Top Resources by Cost" subtitle={waitingForInitialData?'Loading inventory':`${filteredResources.length} resources in current filters`} className="span-3" right={<button className="uc2-link" onClick={()=>exportData('resource')}>Export CSV</button>}><div className="uc2-table-wrap"><table className="uc2-table"><thead><tr><th>Resource</th><th>Resource Group</th><th>Service</th><th>Resource Type</th><th>Region</th><th>Tier</th><th>Actual Cost</th></tr></thead><tbody>{filteredResources.length?filteredResources.map(r=><tr key={r.id}><td><b>{r.name}</b></td><td>{r.resourceGroup||'—'}</td><td>{r.serviceName||'—'}</td><td>{r.type||'—'}</td><td>{r.location||'—'}</td><td>{r.sku||'—'}</td><td className="money"><b>{costDataAvailable?money(r.cost,currency):'—'}</b></td></tr>):<tr><td colSpan="7"><Empty>{waitingForInitialData?'Waiting for Azure resource inventory…':'No resources match the current filters.'}</Empty></td></tr>}</tbody></table></div></Panel>
       </div>
     </> : <>
       <div className="uc2-filterbar"><select value={llmAppFilter} onChange={e=>setLlmAppFilter(e.target.value)}><option value="all">All applications</option>{llmApps.map(x=><option key={x} value={x}>{x}</option>)}</select><select value={llmModelFilter} onChange={e=>setLlmModelFilter(e.target.value)}><option value="all">All models</option>{llmModels.map(x=><option key={x} value={x}>{x}</option>)}</select><select value={llmGroupFilter} onChange={e=>setLlmGroupFilter(e.target.value)}><option value="all">All resource groups</option>{llmGroups.map(x=><option key={x} value={x}>{x}</option>)}</select><button className="uc2-secondary" onClick={()=>{setLlmAppFilter('all');setLlmModelFilter('all');setLlmGroupFilter('all');}}>Reset filters</button></div>
-      <div className="uc2-kpis"><Stat label="Actual LLM Cost" value={llmBillingAvailable?money(llmFilteredCost,currency):'—'} sub={llmBillingAvailable?'Azure billed ActualCost':'Billed-cost detail not available yet'} tone="purple"/><Stat label="Total Tokens" value={llmMetricsAvailable?compact(llmFilteredTotalTokens):'—'} sub="Input + output / Azure Monitor" tone="cyan"/><Stat label="Input Tokens" value={llmMetricsAvailable?compact(llmFilteredInput):'—'} sub="Processed prompt tokens" tone="green"/><Stat label="Output Tokens" value={llmMetricsAvailable?compact(llmFilteredOutput):'—'} sub="Generated completion tokens" tone="green"/><Stat label="Model Requests" value={llmMetricsAvailable?compact(llmFilteredRequests):'—'} sub="Azure OpenAI requests" tone="blue"/><Stat label="Cache Match Rate" value={llmMetricsAvailable&&llmFilteredCache!=null?pct(llmFilteredCache):'—'} sub={llmFilteredCache!=null?'Azure Monitor':'Metric not exposed by Azure Monitor'} tone="cyan"/></div>
+      <div className="uc2-kpis"><Stat label="Actual LLM Cost" value={llmBillingAvailable?money(llmFilteredCost,currency):'—'} sub={llmBillingAvailable?'Azure billed ActualCost':waitingForInitialData?'Loading Azure billed cost':'Billed-cost detail not available yet'} tone="purple"/><Stat label="Total Tokens" value={llmMetricsAvailable?compact(llmFilteredTotalTokens):'—'} sub={waitingForInitialData?'Loading Azure Monitor':'Input + output / Azure Monitor'} tone="cyan"/><Stat label="Input Tokens" value={llmMetricsAvailable?compact(llmFilteredInput):'—'} sub={waitingForInitialData?'Loading Azure Monitor':'Processed prompt tokens'} tone="green"/><Stat label="Output Tokens" value={llmMetricsAvailable?compact(llmFilteredOutput):'—'} sub={waitingForInitialData?'Loading Azure Monitor':'Generated completion tokens'} tone="green"/><Stat label="Model Requests" value={llmMetricsAvailable?compact(llmFilteredRequests):'—'} sub={waitingForInitialData?'Loading Azure Monitor':'Azure OpenAI requests'} tone="blue"/><Stat label="Cache Match Rate" value={llmMetricsAvailable&&llmFilteredCache!=null?pct(llmFilteredCache):'—'} sub={llmFilteredCache!=null?'Azure Monitor':waitingForInitialData?'Loading Azure Monitor':'Metric not exposed by Azure Monitor'} tone="cyan"/></div>
       <div className="uc2-grid llm-grid">
-        <Panel title="Daily LLM Billed Cost" subtitle="ActualCost from Azure Cost Management" className="span-2">{llmBillingAvailable?<LineChart rows={llmDailyFiltered} series={[{key:'totalCost',label:'LLM billed cost'}]} currency={currency}/>:<Empty>LLM billed-cost data has not been returned for this period.</Empty>}</Panel>
-        <Panel title="Cost by Application" subtitle="Application ownership of Azure OpenAI resources">{llmBillingAvailable?<HorizontalBars rows={llmCostByApp} currency={currency}/>:<Empty>LLM billed-cost data has not been returned for this period.</Empty>}</Panel>
-        <Panel title="Token Usage Over Time" subtitle="Input, output and total tokens from Azure Monitor" className="span-2"><LineChart rows={tokenDailySource} series={[{key:'inputTokens',label:'Input tokens',color:'#20bdf5'},{key:'outputTokens',label:'Output tokens',color:'#52dc82'},{key:'totalTokens',label:'Total tokens',color:'#ffb23f'}]}/></Panel>
-        <Panel title="LLM Cost Breakup" subtitle="Actual Cost Management meter classification">{!costDataAvailable?<Empty>Azure billed-cost data is temporarily unavailable; token telemetry remains independent.</Empty>:llmBillingAvailable?<Donut rows={llmFilteredBreakup} total={llmFilteredCost} currency={currency} centerLabel="LLM cost"/>:<Empty>LLM billed-cost data has not been returned for this period.</Empty>}</Panel>
-        <Panel title="Model Requests Over Time" subtitle="Request volume by selected date range" className="span-2"><LineChart rows={requestDaily} series={[{key:'requests',label:'Requests',color:'#2a91ff'}]}/></Panel>
-        <Panel title="Token Cache Match Rate" subtitle="Average cache match rate reported by Azure Monitor"><LineChart rows={cacheDaily} series={[{key:'cache',label:'Cache match %',color:'#71d046'}]}/></Panel>
+        <Panel title="Daily LLM Billed Cost" subtitle="ActualCost from Azure Cost Management" className="span-2">{llmBillingAvailable?<LineChart rows={llmDailyFiltered} series={[{key:'totalCost',label:'LLM billed cost'}]} currency={currency}/>:<Empty>{waitingForInitialData?'Loading Azure billed-cost data…':'LLM billed-cost data has not been returned for this period.'}</Empty>}</Panel>
+        <Panel title="Cost by Application" subtitle="Application ownership of Azure OpenAI resources">{llmBillingAvailable?<HorizontalBars rows={llmCostByApp} currency={currency}/>:<Empty>{waitingForInitialData?'Loading Azure billed-cost data…':'LLM billed-cost data has not been returned for this period.'}</Empty>}</Panel>
+        <Panel title="Token Usage Over Time" subtitle="Input, output and total tokens from Azure Monitor" className="span-2">{llmMetricsAvailable?<LineChart rows={tokenDailySource} series={[{key:'inputTokens',label:'Input tokens',color:'#20bdf5'},{key:'outputTokens',label:'Output tokens',color:'#52dc82'},{key:'totalTokens',label:'Total tokens',color:'#ffb23f'}]}/>:<Empty>{waitingForInitialData?'Loading Azure Monitor token telemetry…':'Azure Monitor token telemetry is not available for this period.'}</Empty>}</Panel>
+        <Panel title="LLM Cost Breakup" subtitle="Actual Cost Management meter classification">{!costDataAvailable?<Empty>{waitingForInitialData?'Loading Azure billed-cost data…':'Azure billed-cost data is temporarily unavailable; token telemetry remains independent.'}</Empty>:llmBillingAvailable?<Donut rows={llmFilteredBreakup} total={llmFilteredCost} currency={currency} centerLabel="LLM cost"/>:<Empty>LLM billed-cost data has not been returned for this period.</Empty>}</Panel>
+        <Panel title="Model Requests Over Time" subtitle="Request volume by selected date range" className="span-2">{llmMetricsAvailable?<LineChart rows={requestDaily} series={[{key:'requests',label:'Requests',color:'#2a91ff'}]}/>:<Empty>{waitingForInitialData?'Loading Azure Monitor request metrics…':'Azure Monitor request metrics are not available for this period.'}</Empty>}</Panel>
+        <Panel title="Token Cache Match Rate" subtitle="Average cache match rate reported by Azure Monitor">{waitingForInitialData?<Empty>Loading Azure Monitor cache metrics…</Empty>:cacheDaily.length?<LineChart rows={cacheDaily} series={[{key:'cache',label:'Cache match %',color:'#71d046'}]}/>:<Empty>Cache match rate is not available for this period.</Empty>}</Panel>
         <Panel title="Tokens by Model / Deployment" subtitle="Total inference tokens"><HorizontalBars rows={tokenByModel} /></Panel>
-        <Panel title="Actual LLM Cost by Meter / Model" subtitle="Billed cost from Azure Cost Management">{!costDataAvailable?<Empty>Azure billed-cost data is temporarily unavailable.</Empty>:llmBillingAvailable?<HorizontalBars rows={llmCostByFilteredModel} currency={currency}/>:<Empty>Billed model cost will appear after the next successful Cost Management refresh.</Empty>}</Panel>
-        <Panel title="Azure OpenAI Deployments" subtitle="No end-user identity or user-level token data" className="span-3" right={<div className="uc2-table-actions"><button className="uc2-link" onClick={()=>exportData('llm')}>Export tokens</button><button className="uc2-link" onClick={()=>exportData('llm-cost')}>Export cost</button><button className="uc2-link" onClick={()=>exportData('llm-template')}>Export template</button></div>}><div className="uc2-table-wrap"><table className="uc2-table"><thead><tr><th>Azure OpenAI Resource</th><th>Resource Group</th><th>Deployment</th><th>Model</th><th>Version</th><th>Input Tokens</th><th>Output Tokens</th><th>Total Tokens</th><th>Requests</th><th>Cache Match</th></tr></thead><tbody>{filteredDeployments.length?filteredDeployments.map((d,i)=><tr key={`${d.resourceId}-${d.deploymentName}-${i}`}><td><b>{d.resourceName}</b></td><td>{d.resourceGroup}</td><td>{d.deploymentName}</td><td>{d.modelName}</td><td>{d.modelVersion}</td><td>{compact(d.inputTokens)}</td><td>{compact(d.outputTokens)}</td><td><b>{compact(d.totalTokens)}</b></td><td>{compact(d.requests)}</td><td>{pct(d.cacheMatchRatePct)}</td></tr>):<tr><td colSpan="10"><Empty>No deployment-level token metrics were returned for this period.</Empty></td></tr>}</tbody></table></div></Panel>
+        <Panel title="Actual LLM Cost by Meter / Model" subtitle="Billed cost from Azure Cost Management">{!costDataAvailable?<Empty>{waitingForInitialData?'Loading Azure billed-cost data…':'Azure billed-cost data is temporarily unavailable.'}</Empty>:llmBillingAvailable?<HorizontalBars rows={llmCostByFilteredModel} currency={currency}/>:<Empty>Billed model cost will appear after the next successful Cost Management refresh.</Empty>}</Panel>
+        <Panel title="Azure OpenAI Deployments" subtitle="No end-user identity or user-level token data" className="span-3" right={<div className="uc2-table-actions"><button className="uc2-link" onClick={()=>exportData('llm')}>Export tokens</button><button className="uc2-link" onClick={()=>exportData('llm-cost')}>Export cost</button><button className="uc2-link" onClick={()=>exportData('llm-template')}>Export template</button></div>}><div className="uc2-table-wrap"><table className="uc2-table"><thead><tr><th>Azure OpenAI Resource</th><th>Resource Group</th><th>Deployment</th><th>Model</th><th>Version</th><th>Input Tokens</th><th>Output Tokens</th><th>Total Tokens</th><th>Requests</th><th>Cache Match</th></tr></thead><tbody>{filteredDeployments.length?filteredDeployments.map((d,i)=><tr key={`${d.resourceId}-${d.deploymentName}-${i}`}><td><b>{d.resourceName}</b></td><td>{d.resourceGroup}</td><td>{d.deploymentName}</td><td>{d.modelName}</td><td>{d.modelVersion}</td><td>{compact(d.inputTokens)}</td><td>{compact(d.outputTokens)}</td><td><b>{compact(d.totalTokens)}</b></td><td>{compact(d.requests)}</td><td>{pct(d.cacheMatchRatePct)}</td></tr>):<tr><td colSpan="10"><Empty>{waitingForInitialData?'Loading Azure OpenAI deployment metrics…':'No deployment-level token metrics were returned for this period.'}</Empty></td></tr>}</tbody></table></div></Panel>
       </div>
     </>}
 
