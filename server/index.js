@@ -1180,7 +1180,8 @@ app.get('/api/admin/cost', requireEntraAuth, async (req, res) => {
     const force = forceText === '1' || forceText === 'true';
     const includeLlmBillingText = String(req.query.includeLlmBilling || '').toLowerCase();
     const includeLlmBilling = includeLlmBillingText === '1' || includeLlmBillingText === 'true';
-    res.json(await costMetrics.getCostIntelligence(useCases, { startDate, endDate, force, includeLlmBilling, backgroundCostRefreshOnly: true }));
+    const result = await costMetrics.getCostIntelligence(useCases, { startDate, endDate, force, includeLlmBilling, backgroundCostRefreshOnly: true });
+    res.json(costMetrics.withLatestMonthlyCostTrend(result));
   } catch (error) {
     res.status(500).json({ configured: true, error: error.message });
   }

@@ -31,6 +31,8 @@ const BUDGET_OVERRIDE = Number(process.env.AZURE_COST_MONTHLY_BUDGET || 0) || nu
 const CACHE_TTL_MS = Number(process.env.AZURE_COST_CACHE_TTL_MS || 5 * 60 * 1000);
 const MAX_STALE_COST_AGE_MS = 20 * 60 * 1000;
 const COST_BACKGROUND_REFRESH_AFTER_MS = 10 * 60 * 1000;
+const COST_MONTHLY_TREND_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const COST_MONTHLY_TREND_RETRY_MS = 60 * 1000;
 const COST_RETRY_ATTEMPTS = Math.max(1, Number(process.env.AZURE_COST_RETRY_ATTEMPTS || 2));
 const COST_RETRY_BASE_MS = Math.max(500, Number(process.env.AZURE_COST_RETRY_BASE_MS || 3000));
 const COST_THROTTLE_COOLDOWN_MS = Math.max(5 * 60 * 1000, Number(process.env.AZURE_COST_THROTTLE_COOLDOWN_MS || 10 * 60 * 1000));
@@ -49,6 +51,9 @@ const cache = new Map();
 const lastSuccessful = new Map();
 const backgroundCostRefreshes = new Map();
 const backgroundCostResults = new Map();
+const monthlyCostTrendSnapshots = new Map();
+const monthlyCostTrendRequests = new Map();
+const monthlyCostTrendLastAttempts = new Map();
 let costThrottleUntil = 0;
 const costDetailsJobs = new Map();
 const costDetailsCompletedReports = new Map();
@@ -174,6 +179,9 @@ function loadPersistentCostCache() {
     if (!fs.existsSync(COST_CACHE_FILE)) return;
     const parsed = JSON.parse(fs.readFileSync(COST_CACHE_FILE, 'utf8'));
     for (const [key, entry] of Object.entries(parsed || {})) {
+      if (entry?.data?.monthlyCostTrend?.ready) {
+        rememberMonthlyCostTrend(entry.data.monthlyCostTrend, entry.data.resourceGroups, entry.data.allSubscriptionResourceGroups);
+      }
       if (!entry?.data || !hasUsableCostSnapshot(entry.data)) continue;
       lastSuccessful.set(key, entry.data);
       cache.set(key, { at: Number(entry.at || 0), data: entry.data });
@@ -414,22 +422,6 @@ function defaultMonthlyCostTrendPeriod(now = new Date()) {
   return { startDate: start.toISOString().slice(0, 10), endDate };
 }
 
-function costDailyQueryPeriod(selectedPeriod, now = new Date()) {
-  const trendPeriod = defaultMonthlyCostTrendPeriod(now);
-  const startDate = selectedPeriod.startDate < trendPeriod.startDate ? selectedPeriod.startDate : trendPeriod.startDate;
-  const endDate = selectedPeriod.endDate > trendPeriod.endDate ? selectedPeriod.endDate : trendPeriod.endDate;
-  const start = new Date(`${startDate}T00:00:00Z`);
-  const endInclusive = new Date(`${endDate}T00:00:00Z`);
-  const endExclusive = new Date(endInclusive.getTime() + 86400000);
-  return {
-    startDate,
-    endDate,
-    from: start.toISOString(),
-    to: endExclusive.toISOString(),
-    days: Math.floor((endInclusive - start) / 86400000) + 1,
-  };
-}
-
 function buildMonthlyCostTrend(dailyRows, currency = 'USD', asOf = new Date().toISOString(), now = new Date()) {
   const period = defaultMonthlyCostTrendPeriod(now);
   const amountsByMonth = new Map();
@@ -454,6 +446,88 @@ function buildMonthlyCostTrend(dailyRows, currency = 'USD', asOf = new Date().to
     period,
     asOf,
   };
+}
+
+function monthlyCostTrendScopeKey(resourceGroups, allSubscriptionResourceGroups = INCLUDE_ALL_RESOURCE_GROUPS) {
+  return allSubscriptionResourceGroups
+    ? '*'
+    : uniqueResourceGroups(resourceGroups || []).map(rgKey).sort().join(',');
+}
+
+function rememberMonthlyCostTrend(trend, resourceGroups, allSubscriptionResourceGroups = INCLUDE_ALL_RESOURCE_GROUPS) {
+  if (!trend?.ready || !Array.isArray(trend.rows)) return;
+  const scopeKey = trend.scopeKey || monthlyCostTrendScopeKey(resourceGroups, allSubscriptionResourceGroups);
+  const existing = monthlyCostTrendSnapshots.get(scopeKey);
+  if (!existing || Date.parse(trend.asOf || '') >= Date.parse(existing.asOf || '')) {
+    monthlyCostTrendSnapshots.set(scopeKey, { ...trend, scopeKey });
+  }
+}
+
+function getLatestMonthlyCostTrend(resourceGroups, allSubscriptionResourceGroups = INCLUDE_ALL_RESOURCE_GROUPS) {
+  const scopeKey = monthlyCostTrendScopeKey(resourceGroups, allSubscriptionResourceGroups);
+  let latest = monthlyCostTrendSnapshots.get(scopeKey) || null;
+  const candidates = [...cache.values(), ...lastSuccessful.values()];
+  for (const entry of candidates) {
+    const data = entry?.data || entry;
+    const trend = data?.monthlyCostTrend;
+    if (!trend?.ready) continue;
+    const candidateScope = trend.scopeKey
+      || monthlyCostTrendScopeKey(data.resourceGroups, data.allSubscriptionResourceGroups);
+    if (candidateScope !== scopeKey) continue;
+    if (!latest || Date.parse(trend.asOf || data.asOf || '') > Date.parse(latest.asOf || '')) {
+      latest = { ...trend, scopeKey };
+    }
+  }
+  if (latest) monthlyCostTrendSnapshots.set(scopeKey, latest);
+  return latest;
+}
+
+function withLatestMonthlyCostTrend(result) {
+  if (!result || typeof result !== 'object') return result;
+  const latest = getLatestMonthlyCostTrend(
+    result.resourceGroups || [],
+    result.allSubscriptionResourceGroups ?? INCLUDE_ALL_RESOURCE_GROUPS,
+  );
+  const current = result.monthlyCostTrend;
+  if (!latest || (current?.ready && Date.parse(current.asOf || '') >= Date.parse(latest.asOf || ''))) return result;
+  return { ...result, monthlyCostTrend: latest };
+}
+
+async function loadMonthlyCostTrend(resourceGroups, allSubscriptionResourceGroups = false) {
+  const scopeKey = monthlyCostTrendScopeKey(resourceGroups, allSubscriptionResourceGroups);
+  const cachedTrend = getLatestMonthlyCostTrend(resourceGroups, allSubscriptionResourceGroups);
+  const cachedAt = Date.parse(cachedTrend?.asOf || '');
+  if (cachedTrend && Number.isFinite(cachedAt) && Date.now() - cachedAt < COST_MONTHLY_TREND_CACHE_TTL_MS) {
+    return { monthlyCostTrend: cachedTrend, warnings: [], throttled: false };
+  }
+
+  if (monthlyCostTrendRequests.has(scopeKey)) return monthlyCostTrendRequests.get(scopeKey);
+  const lastAttemptAt = monthlyCostTrendLastAttempts.get(scopeKey) || 0;
+  if (throttleRemainingMs() > 0 || Date.now() - lastAttemptAt < COST_MONTHLY_TREND_RETRY_MS) {
+    const warnings = cachedTrend ? [] : ['Monthly Azure cost trend refresh is waiting for the Azure Cost Management cooldown to expire.'];
+    return { monthlyCostTrend: cachedTrend, warnings, throttled: throttleRemainingMs() > 0 };
+  }
+
+  monthlyCostTrendLastAttempts.set(scopeKey, Date.now());
+  const request = (async () => {
+    try {
+      const period = defaultMonthlyCostTrendPeriod();
+      const dailyRows = await querySubscriptionDailySnapshot(resourceGroups, period, allSubscriptionResourceGroups);
+      const trend = buildMonthlyCostTrend(dailyRows, dailyRows[0]?.currency || 'USD');
+      trend.scopeKey = scopeKey;
+      rememberMonthlyCostTrend(trend, resourceGroups, allSubscriptionResourceGroups);
+      return { monthlyCostTrend: trend, warnings: [], throttled: false };
+    } catch (err) {
+      const warning = `Monthly Azure cost trend unavailable: ${cleanAzureError(err)}`;
+      return { monthlyCostTrend: cachedTrend, warnings: [warning], throttled: isCostThrottleError(err) };
+    }
+  })();
+  monthlyCostTrendRequests.set(scopeKey, request);
+  try {
+    return await request;
+  } finally {
+    if (monthlyCostTrendRequests.get(scopeKey) === request) monthlyCostTrendRequests.delete(scopeKey);
+  }
 }
 
 function costDetailsRetryDelayMs(response) {
@@ -1110,31 +1184,14 @@ async function loadCostRows(resourceGroups, period, allSubscriptionResourceGroup
 
   try {
     const snapshot = await querySubscriptionCostSnapshot(resourceGroups, period, allSubscriptionResourceGroups);
-    let dailyRows = [];
-    let monthlyTrendAvailable = false;
-    let throttled = false;
-    // The existing daily trend query also supplies the six-month chart. Use a
-    // single wider query rather than adding a separate subscription query.
-    try {
-      await sleep(1000);
-      dailyRows = await querySubscriptionDailySnapshot(resourceGroups, costDailyQueryPeriod(period), allSubscriptionResourceGroups);
-      monthlyTrendAvailable = true;
-    } catch (err) {
-      if (isCostThrottleError(err)) {
-        throttled = true;
-        warnings.push('Daily cost trend refresh was deferred by Azure throttling; core ActualCost totals remain available.');
-      } else {
-        warnings.push(`Daily cost trend unavailable: ${cleanAzureError(err)}`);
-      }
-    }
     return {
       ...snapshot,
-      dailyRows,
-      monthlyTrendAvailable,
-      monthlyTrendAttempted: true,
+      dailyRows: [],
+      monthlyTrendAvailable: false,
+      monthlyTrendAttempted: false,
       source: 'subscription-compact-query',
       warnings,
-      throttled,
+      throttled: false,
       costAvailable: true,
     };
   } catch (err) {
@@ -1665,9 +1722,11 @@ function cachePrimaryCostSnapshot(key, period, resourceGroups, allSubscriptionRe
     }
   }
   const asOf = new Date().toISOString();
-  const monthlyCostTrend = costLoad.monthlyTrendAvailable
-    ? buildMonthlyCostTrend(dailyRows, currency, asOf)
-    : null;
+  const monthlyCostTrend = costLoad.monthlyCostTrend?.ready
+    ? costLoad.monthlyCostTrend
+    : costLoad.monthlyTrendAvailable
+      ? buildMonthlyCostTrend(dailyRows, currency, asOf)
+      : null;
   const byResourceGroup = (costLoad.groupTotals || []).map(group => ({
     name: group.name,
     amount: round2(group.amount),
@@ -1719,7 +1778,7 @@ function cachePrimaryCostSnapshot(key, period, resourceGroups, allSubscriptionRe
     costQuerySource: costLoad.source,
     sourceStatus: {
       cost: 'live',
-      daily: dailyRows.length ? 'live' : 'unavailable',
+      daily: monthlyCostTrend ? 'live' : 'deferred',
       distributions: 'pending',
       llmBilling: 'pending',
       llmTelemetry: 'pending',
@@ -1842,8 +1901,17 @@ async function getCostIntelligence(useCases = [], options = {}) {
   try {
     const warnings = [];
     const costLoad = await loadCostRows(resourceGroups, period, allSubscriptionResourceGroups, options);
-    warnings.push(...costLoad.warnings);
+    costLoad.warnings = Array.isArray(costLoad.warnings) ? costLoad.warnings : [];
     const costAvailable = costSourceAvailable(costLoad);
+    if (costAvailable) {
+      const trendLoad = await loadMonthlyCostTrend(resourceGroups, allSubscriptionResourceGroups);
+      costLoad.monthlyCostTrend = trendLoad.monthlyCostTrend || null;
+      costLoad.monthlyTrendAvailable = !!trendLoad.monthlyCostTrend?.ready;
+      costLoad.monthlyTrendAttempted = true;
+      costLoad.throttled = !!costLoad.throttled || !!trendLoad.throttled;
+      costLoad.warnings.push(...trendLoad.warnings);
+    }
+    warnings.push(...costLoad.warnings);
     if (options._backgroundRefresh && costAvailable) {
       cachePrimaryCostSnapshot(key, period, resourceGroups, allSubscriptionResourceGroups, costLoad);
     }
@@ -2219,7 +2287,7 @@ async function getCostIntelligence(useCases = [], options = {}) {
     }
 
     const hasFreshActualCost = costAvailable && totalCost != null;
-    const currentCoreComplete = hasFreshActualCost && dailyCost.length > 0 && byService.length > 0 && byRegion.length > 0;
+    const currentCoreComplete = hasFreshActualCost && byService.length > 0 && byRegion.length > 0;
     const asOf = new Date().toISOString();
     const result = {
       configured: true,
@@ -2233,7 +2301,9 @@ async function getCostIntelligence(useCases = [], options = {}) {
       resourceCount: inventory.length, openAiResourceCount: openAiResources.length,
       byResourceGroup: costAvailable ? byResourceGroup : byResourceGroup.map(x => ({ ...x, amount: null, pct: null, aiCost: null })),
       byService: costAvailable ? byService : [], byRegion: costAvailable ? byRegion : [], dailyCost: costAvailable ? dailyCost : [],
-      monthlyCostTrend: costLoad.monthlyTrendAvailable ? buildMonthlyCostTrend(dailyCostRaw, currency, asOf) : null,
+      monthlyCostTrend: costLoad.monthlyCostTrend?.ready
+        ? costLoad.monthlyCostTrend
+        : costLoad.monthlyTrendAvailable ? buildMonthlyCostTrend(dailyCostRaw, currency, asOf) : null,
       monthlyTrendAttempted: true,
       serviceCount: new Set(inventory.map(r => r.serviceName || r.type).filter(Boolean)).size,
       resources: inventory.map(r => ({ ...r, cost: costAvailable ? r.cost : null })).sort((a, b) => Number(b.cost || 0) - Number(a.cost || 0)),
@@ -2257,7 +2327,7 @@ async function getCostIntelligence(useCases = [], options = {}) {
       asOf, partial: !currentCoreComplete, stale: false,
       sourceStatus: {
         cost: costAvailable ? 'live' : 'unavailable',
-        daily: dailyCost.length ? 'live' : (costAvailable ? 'deferred' : 'unavailable'),
+        daily: costLoad.monthlyTrendAvailable ? 'live' : (costAvailable ? 'deferred' : 'unavailable'),
         distributions: (byService.length || byRegion.length || byResourceGroup.length) ? 'live' : (costAvailable ? 'deferred' : 'unavailable'),
         llmBilling: costAvailable ? llmBillingStatus : 'deferred',
         llmTelemetry: tokenDaily.length || deploymentRows.length ? 'live' : 'unavailable',
@@ -2335,4 +2405,4 @@ async function getCostIntelligence(useCases = [], options = {}) {
 async function getCostSummary(options = {}) { return getCostIntelligence([], options); }
 function clearCache() { cache.clear(); }
 
-module.exports = { getCostSummary, getCostIntelligence, clearCache };
+module.exports = { getCostSummary, getCostIntelligence, withLatestMonthlyCostTrend, clearCache };
