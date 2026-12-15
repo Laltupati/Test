@@ -451,6 +451,12 @@ function buildMonthlyCostTrend(dailyRows, currency = 'USD', asOf = new Date().to
   };
 }
 
+function validMonthlyCostTrend(t) {
+  return !!(t?.ready && Array.isArray(t.rows) && t.rows.length === 6 &&
+    t.rows.every(r => /^\d{4}-\d{2}$/.test(r.month) && Number.isFinite(Number(r.amount))) &&
+    t.rows.some(r => Number(r.amount) !== 0));
+}
+
 function monthlyCostTrendScopeKey(resourceGroups, allSubscriptionResourceGroups = INCLUDE_ALL_RESOURCE_GROUPS) {
   return allSubscriptionResourceGroups
     ? '*'
@@ -478,7 +484,7 @@ function persistMonthlyTrend() {
   } catch (err) { console.warn('[cost] Cannot persist trend:', err.message); }
 }
 function rememberMonthlyCostTrend(trend, resourceGroups, allSubscriptionResourceGroups = INCLUDE_ALL_RESOURCE_GROUPS) {
-  if (!trend?.ready || !Array.isArray(trend.rows)) return;
+  if (!validMonthlyCostTrend(trend)) return;
   const scopeKey = trend.scopeKey || monthlyCostTrendScopeKey(resourceGroups, allSubscriptionResourceGroups);
   const existing = monthlyCostTrendSnapshots.get(scopeKey);
   if (!existing || Date.parse(trend.asOf || '') >= Date.parse(existing.asOf || '')) {
@@ -490,11 +496,12 @@ function rememberMonthlyCostTrend(trend, resourceGroups, allSubscriptionResource
 function getLatestMonthlyCostTrend(resourceGroups, allSubscriptionResourceGroups = INCLUDE_ALL_RESOURCE_GROUPS) {
   const scopeKey = monthlyCostTrendScopeKey(resourceGroups, allSubscriptionResourceGroups);
   let latest = monthlyCostTrendSnapshots.get(scopeKey) || null;
+  if (!validMonthlyCostTrend(latest)) latest = null;
   const candidates = [...cache.values(), ...lastSuccessful.values()];
   for (const entry of candidates) {
     const data = entry?.data || entry;
     const trend = data?.monthlyCostTrend;
-    if (!trend?.ready) continue;
+    if (!validMonthlyCostTrend(trend)) continue;
     const candidateScope = trend.scopeKey
       || monthlyCostTrendScopeKey(data.resourceGroups, data.allSubscriptionResourceGroups);
     if (candidateScope !== scopeKey) continue;
@@ -513,7 +520,8 @@ function withLatestMonthlyCostTrend(result) {
     result.allSubscriptionResourceGroups ?? INCLUDE_ALL_RESOURCE_GROUPS,
   );
   const current = result.monthlyCostTrend;
-  if (!latest || (current?.ready && Date.parse(current.asOf || '') >= Date.parse(latest.asOf || ''))) return result;
+  if (!latest) return validMonthlyCostTrend(current) ? result : { ...result, monthlyCostTrend: null };
+  if (validMonthlyCostTrend(current) && Date.parse(current.asOf || '') >= Date.parse(latest.asOf || '')) return result;
   return { ...result, monthlyCostTrend: latest };
 }
 
@@ -521,7 +529,7 @@ async function loadMonthlyCostTrend(resourceGroups, allSubscriptionResourceGroup
   const scopeKey = monthlyCostTrendScopeKey(resourceGroups, allSubscriptionResourceGroups);
   const cachedTrend = getLatestMonthlyCostTrend(resourceGroups, allSubscriptionResourceGroups);
   const cachedAt = Date.parse(cachedTrend?.asOf || '');
-  if (cachedTrend && Number.isFinite(cachedAt) && Date.now() - cachedAt < COST_MONTHLY_TREND_CACHE_TTL_MS) {
+  if (validMonthlyCostTrend(cachedTrend) && Number.isFinite(cachedAt) && Date.now() - cachedAt < COST_MONTHLY_TREND_CACHE_TTL_MS) {
     return { monthlyCostTrend: cachedTrend, warnings: [], throttled: false };
   }
 
@@ -536,8 +544,13 @@ async function loadMonthlyCostTrend(resourceGroups, allSubscriptionResourceGroup
   const request = (async () => {
     try {
       const period = defaultMonthlyCostTrendPeriod();
-      const dailyRows = await querySubscriptionDailySnapshot(resourceGroups, period, allSubscriptionResourceGroups);
-      const trend = buildMonthlyCostTrend(dailyRows, dailyRows[0]?.currency || 'USD');
+      const monthlyRows = await querySubscriptionMonthlySnapshot(resourceGroups, period, allSubscriptionResourceGroups);
+      const trend = buildMonthlyCostTrend(monthlyRows, monthlyRows[0]?.currency || 'USD');
+      if (!validMonthlyCostTrend(trend)) return {
+        monthlyCostTrend: validMonthlyCostTrend(cachedTrend) ? cachedTrend : null,
+        warnings: ['Monthly ActualCost returned no verified non-zero amounts; refusing to cache a misleading zero trend.'],
+        throttled: false,
+      };
       trend.scopeKey = scopeKey;
       rememberMonthlyCostTrend(trend, resourceGroups, allSubscriptionResourceGroups);
       return { monthlyCostTrend: trend, warnings: [], throttled: false };
@@ -1159,6 +1172,26 @@ async function querySubscriptionCostSnapshot(resourceGroups, period, allSubscrip
     groupTotals: [...groupTotals.values()].map(x => ({ ...x, amount: round2(x.amount) })),
     currency,
   };
+}
+
+async function querySubscriptionMonthlySnapshot(resourceGroups, period, allSubscriptionResourceGroups = false) {
+  const filter = allSubscriptionResourceGroups ? undefined : resourceGroupFilter(resourceGroups);
+  const body = {
+    type: 'ActualCost', ...customTimeframe(period),
+    dataset: { granularity: 'Monthly',
+      aggregation: { totalCost: { name: 'PreTaxCost', function: 'Sum' } },
+      ...(filter ? { filter } : {}),
+    },
+  };
+  const json = await costQuery(subscriptionScope(), body);
+  const { columns, idx, rows, costIdx, currencyIdx } = parseCostRows(json);
+  const dateColumn = ['UsageDate', 'Date', 'BillingPeriodStartDate'].find(name => columns.includes(name));
+  if (!dateColumn) throw new Error('Azure monthly cost response lacks a date column.');
+  return rows.map(row => ({
+    date: normalizeCostDate(row[idx(dateColumn)]),
+    amount: requiredCostNumber(row[costIdx], 'Monthly ActualCost'),
+    currency: currencyIdx >= 0 ? (row[currencyIdx] || 'USD') : 'USD',
+  })).filter(row => row.date && row.date >= period.startDate && row.date <= period.endDate);
 }
 
 async function querySubscriptionDailySnapshot(resourceGroups, period, allSubscriptionResourceGroups = false) {

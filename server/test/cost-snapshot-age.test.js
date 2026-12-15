@@ -6,7 +6,7 @@ const vm = require('node:vm');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'costMetrics.js'), 'utf8');
 
-test('validated Azure snapshots remain usable for seven days', () => {
+test('validated snapshots remain usable for seven days', () => {
   const start = source.indexOf('const MAX_STALE_COST_AGE_MS');
   const end = source.indexOf('\nfunction loadPersistentCostCache(', start);
   assert.ok(start >= 0 && end > start);
