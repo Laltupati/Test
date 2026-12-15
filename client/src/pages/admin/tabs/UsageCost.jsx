@@ -174,12 +174,10 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
   const [llmModelFilter, setLlmModelFilter] = useState('all');
   const [llmGroupFilter, setLlmGroupFilter] = useState('all');
 
-  // Opening the tab always requests current-month ActualCost, regardless of
-  // the last date range held by the parent Admin component.
+  // Initialize with current month, even if the parent retains a historical selection.
   useEffect(() => {
-    const current = defaultCostPeriod();
-    reloadCost?.({ ...current, force: false, includeLlmBilling: false });
-    // Intentional one-time mount request. Date edits are never reset by polling.
+    reloadCost?.({ ...defaultCostPeriod(), force: false, includeLlmBilling: false });
+    // This is intentionally a mount-only fetch; background polling must not reset date edits.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -313,9 +311,9 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
   }),[resourceDetails,filteredResourceIds]);
   const hasDashboardFilter = groupFilter!=='all'||serviceFilter!=='all'||regionFilter!=='all'||!!search.trim();
   const filteredTotal = useMemo(()=>{
-    if (!hasDashboardFilter) return costDataAvailable ? Number(cost.totalCost) : null;
+    if (!hasDashboardFilter) return Number(cost?.totalCost||0);
     return filteredDetails.reduce((sum,r)=>sum+Number(r.cost||0),0);
-  },[hasDashboardFilter,cost?.totalCost,costDataAvailable,filteredDetails]);
+  },[hasDashboardFilter,cost?.totalCost,filteredDetails]);
   const filteredMonthlyTrend = useMemo(() => {
     if (!monthlyTrend?.ready || !Array.isArray(monthlyTrend.rows)) return [];
     if (!hasDashboardFilter || !Array.isArray(monthlyTrend.resourceRows)) return monthlyTrend.rows;
@@ -395,15 +393,11 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
   const llmDailyFiltered=(()=>{const m=new Map();filteredLlmCosts.forEach(x=>{const r=m.get(x.usageDate)||{date:x.usageDate,totalCost:0};r.totalCost+=Number(x.cost||0);m.set(x.usageDate,r);});return [...m.values()].sort((a,b)=>a.date.localeCompare(b.date));})();
 
   const exportData = (kind) => {
-    if (!cost || cost.period?.startDate !== startDate || cost.period?.endDate !== endDate) {
-      window.alert('Apply the selected date range and wait for its data before exporting.');
-      return;
-    }
-    const stamp=`${cost?.period?.startDate || startDate}_to_${cost?.period?.endDate || endDate}`;
+    const stamp=`${startDate}_to_${endDate}`;
     if (kind==='resource') {
       const allowedIds = new Set(filteredResources.map(r => String(r.id || '').toLowerCase()));
       const headers=['UsageDate','ResourceId','ResourceType','ResourceLocation','ResourceGroupName','ServiceName','ServiceTier','Meter','CostUSD','Cost','Currency'];
-      const detailRows = resourceDetails.filter(r => !hasDashboardFilter || allowedIds.has(String(r.resourceId || '').toLowerCase())).slice().sort((a,b)=>String(a.usageDate||'').localeCompare(String(b.usageDate||''))||String(a.resourceGroupName||'').localeCompare(String(b.resourceGroupName||''))||String(a.serviceName||'').localeCompare(String(b.serviceName||''))||String(a.resourceId||'').localeCompare(String(b.resourceId||'')));
+      const detailRows = resourceDetails.filter(r => !allowedIds.size || allowedIds.has(String(r.resourceId || '').toLowerCase())).slice().sort((a,b)=>String(a.usageDate||'').localeCompare(String(b.usageDate||''))||String(a.resourceGroupName||'').localeCompare(String(b.resourceGroupName||''))||String(a.serviceName||'').localeCompare(String(b.serviceName||''))||String(a.resourceId||'').localeCompare(String(b.resourceId||'')));
       const rows=(detailRows.length ? detailRows : filteredResources).map(r=> detailRows.length
         ? [r.usageDate,r.resourceId,r.resourceType,r.resourceLocation,r.resourceGroupName,r.serviceName,r.serviceTier,r.meter,r.costUSD,r.cost,r.currency]
         : [startDate,r.id,r.type,r.location,r.resourceGroup,r.serviceName,r.sku,'',r.currency==='USD'?r.cost:'',r.cost,r.currency||currency]);
@@ -453,7 +447,7 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
         <label title="Select up to 12 months of Azure cost data">From<input type="date" value={startDate} min={earliestStartDate} max={endDate || isoToday()} onChange={e=>setStartDate(e.target.value)} /></label>
         <label title="Select up to 12 months of Azure cost data">To<input type="date" value={endDate} min={startDate} max={latestEndDate} onChange={e=>setEndDate(e.target.value)} /></label>
         <button className="uc2-primary" onClick={apply} disabled={costLoading || !validDateRange}>{costLoading?'Loading…':'Apply'}</button>
-        <select className="uc2-export" defaultValue="" onChange={e=>{if(e.target.value) exportData(e.target.value); e.target.value='';}}><option value="" disabled>Export ▾</option><option value="resource" disabled={!costDataAvailable || !resourceDetails.length}>Resource cost CSV</option><option value="llm">LLM token CSV</option><option value="llm-cost" disabled={!costDataAvailable}>LLM cost CSV</option><option value="llm-template" disabled={!costDataAvailable}>LLM token cost template CSV</option><option value="json">Full snapshot JSON</option></select>
+        <select className="uc2-export" defaultValue="" onChange={e=>{if(e.target.value) exportData(e.target.value); e.target.value='';}}><option value="" disabled>Export ▾</option><option value="resource" disabled={!costDataAvailable}>Resource cost CSV</option><option value="llm">LLM token CSV</option><option value="llm-cost" disabled={!costDataAvailable}>LLM cost CSV</option><option value="llm-template" disabled={!costDataAvailable}>LLM token cost template CSV</option><option value="json">Full snapshot JSON</option></select>
         <button className="uc2-secondary" onClick={()=>refresh(true)} disabled={costLoading}>↻ Refresh</button>
       </div>
     </div>
@@ -477,18 +471,18 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
       const delayedSources = ['daily', 'distributions', 'llmBilling', 'llmTelemetry']
         .filter(source => viewCost.sourceStatus?.[source] && viewCost.sourceStatus[source] !== 'live');
       const primary = waitingForInitialData
-        ? 'Loading the saved Azure Cost Management snapshot. Azure refreshes run in the background; the last validated snapshot is shown with its timestamp while a refresh runs.'
+        ? 'Loading the saved Azure Cost Management snapshot. Azure refreshes run in the background; the last verified snapshot remains available during Azure throttling.'
         : viewCost.costDetailsPending
         ? `Azure Cost Details report is still processing; it will be checked again in about ${retryDelayLabel(viewCost.retryAfterSeconds)}. ${costDataAvailable ? `Showing the report collected at ${capturedAt || 'an unknown time'} (${snapshotAge}).` : 'No validated Azure cost report is available yet.'}`
         : viewCost.stale
         ? `Showing the ${viewCost.costQuerySource === 'cost-details-report' ? 'Azure Cost Details report' : 'Azure Cost Management result'} collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}). A background refresh is running; snapshots older than 20 minutes are not used.`
         : costError && costDataAvailable
-        ? `The latest refresh failed; showing the Azure cost result collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}). The last validated snapshot remains visible during refresh.`
+        ? `The latest refresh failed; showing the Azure cost result collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}). A timestamp identifies the last verified snapshot.`
         : viewCost.partial && costDataAvailable && viewCost.sourceStatus?.cost === 'live'
         ? `Azure ActualCost collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}).${delayedSources.length ? ` Supporting sources are still refreshing: ${delayedSources.join(', ')}.` : ''}`
         : throttled
         ? (costDataAvailable
-          ? `Azure throttled the latest refresh; showing the cost result collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}). The validated snapshot is retained during throttling; next retry in about ${retryDelayLabel(viewCost.retryAfterSeconds)}.`
+          ? `Azure throttled the latest refresh; showing the cost result collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}). The last validated snapshot is retained during Azure throttling; next retry in about ${retryDelayLabel(viewCost.retryAfterSeconds)}.`
           : `Azure Cost Management throttled the request. ${viewCost.costRefreshPending ? 'The background refresh is still running.' : 'The completed refresh returned no valid cost result.'} Retrying in about ${retryDelayLabel(viewCost.retryAfterSeconds)}; no recent Azure cost snapshot is available yet. ${costError || warnings[0] || viewCost.error || viewCost.reason || ''}`)
         : (!costDataAvailable
           ? viewCost.costRefreshPending

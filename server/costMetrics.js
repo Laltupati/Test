@@ -29,18 +29,18 @@ const LEGACY_RESOURCE_GROUP = process.env.AZURE_COST_RESOURCE_GROUP;
 const BUDGET_NAME = process.env.AZURE_BUDGET_NAME;
 const BUDGET_OVERRIDE = Number(process.env.AZURE_COST_MONTHLY_BUDGET || 0) || null;
 const CACHE_TTL_MS = Number(process.env.AZURE_COST_CACHE_TTL_MS || 5 * 60 * 1000);
-// Retain last verified cost across Azure throttling and App Service restarts.
-// Freshness is separately indicated by the background refresh threshold.
-const MAX_STALE_COST_AGE_MS = Math.max(20 * 60 * 1000, Number(process.env.AZURE_COST_MAX_SNAPSHOT_AGE_MS || 48 * 60 * 60 * 1000));
-const COST_BACKGROUND_REFRESH_AFTER_MS = 10 * 60 * 1000;
+// 15-minute refresh cadence; preserve a verified snapshot during Azure throttling.
+// This is a fallback ceiling, not a claim that the data is 15 minutes fresh.
+const MAX_STALE_COST_AGE_MS = Math.max(15 * 60 * 1000, Number(process.env.AZURE_COST_MAX_SNAPSHOT_AGE_MS || 7 * 24 * 60 * 60 * 1000));
+const COST_BACKGROUND_REFRESH_AFTER_MS = 15 * 60 * 1000;
 const COST_MONTHLY_TREND_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
-const COST_MONTHLY_TREND_FILE = process.env.AZURE_COST_MONTHLY_TREND_FILE || '/home/data/genai-playground-monthly-trend.json';
 const COST_MONTHLY_TREND_RETRY_MS = 60 * 1000;
 const COST_RETRY_ATTEMPTS = Math.max(1, Number(process.env.AZURE_COST_RETRY_ATTEMPTS || 2));
 const COST_RETRY_BASE_MS = Math.max(500, Number(process.env.AZURE_COST_RETRY_BASE_MS || 3000));
 const COST_THROTTLE_COOLDOWN_MS = Math.max(5 * 60 * 1000, Number(process.env.AZURE_COST_THROTTLE_COOLDOWN_MS || 10 * 60 * 1000));
 const COST_API_VERSION = process.env.AZURE_COST_API_VERSION || '2025-03-01';
 const COST_CACHE_FILE = process.env.AZURE_COST_CACHE_FILE || '/home/data/genai-playground-cost-cache.json';
+const COST_TREND_CACHE_FILE = process.env.AZURE_COST_TREND_CACHE_FILE || '/home/data/genai-playground-cost-trend.json';
 const COST_THROTTLE_FILE = process.env.AZURE_COST_THROTTLE_FILE || '/home/data/genai-playground-cost-throttle.json';
 const COST_DETAILS_API_VERSION = process.env.AZURE_COST_DETAILS_API_VERSION || '2025-03-01';
 const COST_DETAILS_STATE_FILE = process.env.AZURE_COST_DETAILS_STATE_FILE || '/home/data/genai-playground-cost-details-state.json';
@@ -457,26 +457,25 @@ function monthlyCostTrendScopeKey(resourceGroups, allSubscriptionResourceGroups 
     : uniqueResourceGroups(resourceGroups || []).map(rgKey).sort().join(',');
 }
 
-function loadPersistentMonthlyTrends() {
+function loadPersistentMonthlyTrend() {
   try {
     const fs = require('fs');
-    if (!fs.existsSync(COST_MONTHLY_TREND_FILE)) return;
-    const saved = JSON.parse(fs.readFileSync(COST_MONTHLY_TREND_FILE, 'utf8'));
-    for (const [scope, trend] of Object.entries(saved || {})) {
-      if (trend?.ready && Array.isArray(trend.rows) && Number.isFinite(Date.parse(trend.asOf || '')))
-        monthlyCostTrendSnapshots.set(scope, { ...trend, scopeKey: scope });
+    if (!fs.existsSync(COST_TREND_CACHE_FILE)) return;
+    const values = JSON.parse(fs.readFileSync(COST_TREND_CACHE_FILE, 'utf8'));
+    for (const [key, trend] of Object.entries(values || {})) {
+      if (trend?.ready && Array.isArray(trend.rows)) monthlyCostTrendSnapshots.set(key, trend);
     }
-  } catch (err) { console.warn('[cost] Monthly trend cache read failed:', err.message); }
+  } catch (err) { console.warn('[cost] Cannot load persisted trend:', err.message); }
 }
-function persistMonthlyTrends() {
+function persistMonthlyTrend() {
   try {
     const fs = require('fs');
     const path = require('path');
-    fs.mkdirSync(path.dirname(COST_MONTHLY_TREND_FILE), { recursive: true });
-    const tmp = `${COST_MONTHLY_TREND_FILE}.tmp`;
+    fs.mkdirSync(path.dirname(COST_TREND_CACHE_FILE), { recursive: true });
+    const tmp = COST_TREND_CACHE_FILE + '.tmp';
     fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(monthlyCostTrendSnapshots)));
-    fs.renameSync(tmp, COST_MONTHLY_TREND_FILE);
-  } catch (err) { console.warn('[cost] Monthly trend cache save failed:', err.message); }
+    fs.renameSync(tmp, COST_TREND_CACHE_FILE);
+  } catch (err) { console.warn('[cost] Cannot persist trend:', err.message); }
 }
 function rememberMonthlyCostTrend(trend, resourceGroups, allSubscriptionResourceGroups = INCLUDE_ALL_RESOURCE_GROUPS) {
   if (!trend?.ready || !Array.isArray(trend.rows)) return;
@@ -484,7 +483,7 @@ function rememberMonthlyCostTrend(trend, resourceGroups, allSubscriptionResource
   const existing = monthlyCostTrendSnapshots.get(scopeKey);
   if (!existing || Date.parse(trend.asOf || '') >= Date.parse(existing.asOf || '')) {
     monthlyCostTrendSnapshots.set(scopeKey, { ...trend, scopeKey });
-    persistMonthlyTrends();
+    persistMonthlyTrend();
   }
 }
 
@@ -522,7 +521,7 @@ async function loadMonthlyCostTrend(resourceGroups, allSubscriptionResourceGroup
   const scopeKey = monthlyCostTrendScopeKey(resourceGroups, allSubscriptionResourceGroups);
   const cachedTrend = getLatestMonthlyCostTrend(resourceGroups, allSubscriptionResourceGroups);
   const cachedAt = Date.parse(cachedTrend?.asOf || '');
-  if (cachedTrend && cachedTrend.period?.startDate === defaultMonthlyCostTrendPeriod().startDate && Number.isFinite(cachedAt) && Date.now() - cachedAt < COST_MONTHLY_TREND_CACHE_TTL_MS) {
+  if (cachedTrend && Number.isFinite(cachedAt) && Date.now() - cachedAt < COST_MONTHLY_TREND_CACHE_TTL_MS) {
     return { monthlyCostTrend: cachedTrend, warnings: [], throttled: false };
   }
 
@@ -670,7 +669,7 @@ async function tryCostDetailsReportFallback(resourceGroups, period, allSubscript
   return aggregateCostDetailsRows(detailRows);
 }
 
-loadPersistentMonthlyTrends();
+loadPersistentMonthlyTrend();
 loadPersistentCostCache();
 loadPersistentThrottleState();
 loadPersistentCostDetailsState();
@@ -1866,16 +1865,15 @@ async function getCostIntelligence(useCases = [], options = {}) {
           warnings: [...new Set([...(saved.data.warnings || []), ...failedRefresh.result.warnings])],
         };
       }
-      const refreshDue = options.force
-        || ageMs >= COST_BACKGROUND_REFRESH_AFTER_MS
-        || (saved.data.costRefreshPending && !refreshInFlight)
-        || !saved.data.monthlyTrendAttempted;
+      const refreshDue = ageMs >= COST_BACKGROUND_REFRESH_AFTER_MS
+        || (saved.data.costRefreshPending && !refreshInFlight && ageMs >= COST_BACKGROUND_REFRESH_AFTER_MS)
+        || (!saved.data.monthlyTrendAttempted && ageMs >= COST_BACKGROUND_REFRESH_AFTER_MS);
       if (!refreshDue) {
         return {
           ...saved.data,
           stale: false,
           partial: !!saved.data.partial,
-          costRefreshPending: !!saved.data.costRefreshPending,
+          costRefreshPending: refreshInFlight,
         };
       }
 
