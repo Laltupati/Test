@@ -473,9 +473,9 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
         : viewCost.costDetailsPending
         ? `Azure Cost Details report is still processing; it will be checked again in about ${retryDelayLabel(viewCost.retryAfterSeconds)}. ${costDataAvailable ? `Showing the report collected at ${capturedAt || 'an unknown time'} (${snapshotAge}).` : 'No validated Azure cost report is available yet.'}`
         : viewCost.stale
-        ? `Showing the ${viewCost.costQuerySource === 'cost-details-report' ? 'Azure Cost Details report' : 'Azure Cost Management result'} collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}). A background refresh is running; snapshots older than 20 minutes are not used.`
+        ? `Showing the ${viewCost.costQuerySource === 'cost-details-report' ? 'Azure Cost Details report' : 'Azure Cost Management result'} collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}). A background refresh is running; snapshots older than 20 minutes are marked stale and refresh is requested.`
         : costError && costDataAvailable
-        ? `The latest refresh failed; showing the Azure cost result collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}). Snapshots older than 20 minutes are not used.`
+        ? `The latest refresh failed; showing the Azure cost result collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}). Snapshots older than 20 minutes are marked stale while refresh is requested.`
         : viewCost.partial && costDataAvailable && viewCost.sourceStatus?.cost === 'live'
         ? `Azure ActualCost collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}).${delayedSources.length ? ` Supporting sources are still refreshing: ${delayedSources.join(', ')}.` : ''}`
         : throttled

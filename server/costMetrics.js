@@ -29,8 +29,10 @@ const LEGACY_RESOURCE_GROUP = process.env.AZURE_COST_RESOURCE_GROUP;
 const BUDGET_NAME = process.env.AZURE_BUDGET_NAME;
 const BUDGET_OVERRIDE = Number(process.env.AZURE_COST_MONTHLY_BUDGET || 0) || null;
 const CACHE_TTL_MS = Number(process.env.AZURE_COST_CACHE_TTL_MS || 5 * 60 * 1000);
-const MAX_STALE_COST_AGE_MS = Math.max(20 * 60 * 1000, Number(process.env.AZURE_COST_MAX_SNAPSHOT_AGE_MS || 7 * 24 * 60 * 60 * 1000));
-const COST_BACKGROUND_REFRESH_AFTER_MS = Math.max(10 * 60 * 1000, Number(process.env.AZURE_COST_BACKGROUND_REFRESH_AFTER_MS || 60 * 60 * 1000));
+// Retention is independent of the 20-minute freshness target.
+const MAX_STALE_COST_AGE_MS = Math.max(20 * 60 * 1000, Number(process.env.AZURE_COST_SNAPSHOT_RETENTION_MS || 7 * 24 * 60 * 60 * 1000));
+const COST_FRESHNESS_TARGET_MS = 20 * 60 * 1000;
+const COST_BACKGROUND_REFRESH_AFTER_MS = Math.max(60 * 1000, Number(process.env.AZURE_COST_BACKGROUND_REFRESH_AFTER_MS || 15 * 60 * 1000));
 const COST_MONTHLY_TREND_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const COST_MONTHLY_TREND_RETRY_MS = 60 * 1000;
 const COST_RETRY_ATTEMPTS = Math.max(1, Number(process.env.AZURE_COST_RETRY_ATTEMPTS || 2));
