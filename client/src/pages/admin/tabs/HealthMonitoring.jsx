@@ -1,17 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { timeAgo, statusBadge } from '../format';
-
-// The API may return CC recipients as an array (new format) or as a
-// comma/semicolon-delimited string (legacy environment-variable format).
-// Normalize both so notification metadata can never crash the whole page.
-function formatCcRecipients(value) {
-  const recipients = Array.isArray(value)
-    ? value
-    : typeof value === 'string'
-      ? value.split(/[;,]/)
-      : [];
-  return recipients.map((item) => String(item || '').trim()).filter(Boolean).join(', ');
-}
 
 const PREVIEW_ERRORS = [
   {
@@ -34,9 +22,13 @@ function friendlyLastError(app) {
     const code = app.statusCode || app.lastError?.statusCode || 403;
     return `Azure App Service stopped (HTTP ${code})`;
   }
-  if (['inactive'].includes(app.status) && app.dependencyHealth?.status === 'unhealthy') {
+  if (app.status === 'degraded') {
     const dependency = app.dependencyHealth?.failingDependency || app.lastError?.dependency;
     return dependency ? `${dependency} dependency failure` : (app.lastError?.errorMessage || 'Application dependency/error detected');
+  }
+  if (app.status === 'restricted') {
+    const code = app.statusCode || app.lastError?.statusCode;
+    return code ? `Authentication required (HTTP ${code})` : 'Authentication required (401/403)';
   }
   if (app.lastError?.errorMessage) return app.lastError.errorMessage;
   if (app.lastError?.errorType === 'http_error') return 'HTTP request failed';
@@ -63,8 +55,11 @@ function AzureMetric({ label, value, tone }) {
 
 function statusTone(status) {
   if (status === 'active') return 'healthy';
-  if (status === 'stopped') return 'stopped';
-  if (['inactive'].includes(status)) return 'unavailable';
+  if (status === 'degraded') return 'degraded';
+  if (status === 'restricted') return 'restricted';
+  if (status === 'stopped') return 'down';
+  if (status === 'inactive') return 'down';
+  if (status === 'monitoring_error') return 'degraded';
   return 'unknown';
 }
 
@@ -109,50 +104,15 @@ function severityLabel(severity) {
   return 'Low / Info';
 }
 
-function downloadCompleteLogs(format, app, entries) {
-  if (!entries.length) return;
-
-  const fileName = `${String(app?.id || 'application').replace(/[^a-z0-9-_]/gi, '-')}-azure-errors`;
-  let content;
-  let mimeType;
-  let extension;
-
-  if (format === 'json') {
-    content = JSON.stringify(entries, null, 2);
-    mimeType = 'application/json';
-    extension = 'json';
-  } else {
-    const fields = ['TimeGenerated', 'Source', 'Level', 'Severity', 'Dependency', 'ErrorCategory', 'ResourceName', 'ResourceRole', 'Message', '_ResourceId'];
-    const escapeCell = (value) => {
-      let text = String(value ?? '');
-      if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`;
-      return `"${text.replace(/"/g, '""')}"`;
-    };
-    content = [
-      fields.map(escapeCell).join(','),
-      ...entries.map((entry) => fields.map((field) => escapeCell(entry[field])).join(',')),
-    ].join('\r\n');
-    mimeType = 'text/csv;charset=utf-8';
-    extension = 'csv';
-  }
-
-  const url = URL.createObjectURL(new Blob([content], { type: mimeType }));
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = `${fileName}.${extension}`;
-  anchor.click();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
 function highestSeverity(app, errors = []) {
   // Operational severity represents CURRENT application impact. Historical
   // Log Analytics evidence remains available in Complete Error Logs, but it
   // must not keep a recovered/healthy or access-restricted app actionable.
   if (!app) return null;
-  if (app.status === 'active') return null;
+  if (app.status === 'active' || app.status === 'restricted') return null;
   if (app.status === 'stopped' || app.status === 'inactive') return 'critical';
-  if (app.status === 'monitoring_error' || app.status === 'restricted') return 'critical';
-  if (['inactive'].includes(app.status) && app.dependencyHealth?.status === 'unhealthy') return 'critical';
+  if (app.status === 'monitoring_error') return 'medium';
+  if (app.status === 'degraded' && app.dependencyHealth?.status === 'unhealthy') return 'critical';
 
   const values = errors.filter((entry) => isRecentError(entry, 5)).map(errorSeverity);
   if (app?.actionRequired && app?.errorSeverity) values.push(normalizeSeverity(app.errorSeverity));
@@ -208,22 +168,15 @@ export default function HealthMonitoring({ apps, summary, checkOne, checkingId, 
       const data = await loadAppErrors();
       if (cancelled) return;
       if (!data) {
-        // A failed/timeout HTTP request is not evidence that Log Analytics is
-        // unconfigured. Preserve the last known configuration and live rows;
-        // only an explicit configured:false response may enable Preview Mode.
+        setLogsConfigured(false);
         setLogLoadError(true);
-        setLogErrorMessage('Unable to reach the GenAI Playground log API. Retrying automatically.');
+        setLogErrorMessage('Unable to reach the GenAI Playground log API.');
         return;
       }
       setLogLoadError(Boolean(data.queryError || data.error));
       setLogErrorMessage(data.error || '');
-      // Preview is reserved for an explicit backend response that Azure
-      // Monitor is not configured. Transient query failures stay in the
-      // connected/error state and never inject sample data.
-      setLogsConfigured(data.configured === false ? false : true);
-      if (!data.queryError && !data.error && data.apps) {
-        setErrorMap(data.apps);
-      }
+      setLogsConfigured(data.configured !== false);
+      setErrorMap(data.apps || {});
     };
 
     load();
@@ -244,10 +197,14 @@ export default function HealthMonitoring({ apps, summary, checkOne, checkingId, 
     }
   }, [apps, selectedId]);
 
-  const previewMode = logsConfigured === false;
-  const azureQueryFailed = logLoadError;
+  const previewMode = logsConfigured !== true;
+  const azureQueryFailed = logsConfigured === true && logLoadError;
   const azureLive = logsConfigured === true && !logLoadError;
-  const azureConnecting = logsConfigured === null && !logLoadError;
+  const criticalIssueCount = useMemo(
+    () => apps.filter((app) => highestSeverity(app, errorMap[app.id] || []) === 'critical').length,
+    [apps, errorMap]
+  );
+
   const selectedIndex = Math.max(0, apps.findIndex((app) => app.id === selectedId));
   const selectedApp = apps[selectedIndex] || apps[0];
   const selectedLiveErrors = selectedApp ? (errorMap[selectedApp.id] || []) : [];
@@ -265,8 +222,8 @@ export default function HealthMonitoring({ apps, summary, checkOne, checkingId, 
     : (selectedLiveErrors.length ? selectedLiveErrors : selectedLatchedErrors);
   const selectedPreviewUrgent = previewMode && selectedSampleErrors.length > 0;
   const selectedDependencies = dependencySummary(selectedRecentErrors.length ? selectedRecentErrors : selectedUrgentErrors, selectedApp);
-  const selectedCriticalDependency = ['inactive'].includes(selectedApp?.status) && selectedApp?.dependencyHealth?.status === 'unhealthy';
-  const selectedOperationallyHealthy = selectedApp?.status === 'active';
+  const selectedCriticalDependency = selectedApp?.status === 'degraded' && selectedApp?.dependencyHealth?.status === 'unhealthy';
+  const selectedOperationallyHealthy = selectedApp?.status === 'active' || selectedApp?.status === 'restricted';
   const selectedSeverityEvidenceBase = selectedOperationallyHealthy
     ? []
     : (selectedUrgentErrors.length
@@ -281,7 +238,7 @@ export default function HealthMonitoring({ apps, summary, checkOne, checkingId, 
   const selectedHighestSeverity = highestSeverity(selectedApp, selectedSeverityEvidence);
   const selectedSeveritySummary = ['critical', 'high', 'medium', 'low'].reduce((acc, severity) => {
     const match = selectedSeverityEvidence.find((entry) => errorSeverity(entry) === severity);
-    const activeFromApp = ['inactive'].includes(selectedApp?.status) && normalizeSeverity(selectedApp?.errorSeverity) === severity;
+    const activeFromApp = selectedApp?.status === 'degraded' && normalizeSeverity(selectedApp?.errorSeverity) === severity;
     acc[severity] = {
       active: Boolean(match || activeFromApp),
       detail: issueTitle(match, selectedApp),
@@ -293,7 +250,7 @@ export default function HealthMonitoring({ apps, summary, checkOne, checkingId, 
     .sort((a, b) => (SEVERITY_ORDER[errorSeverity(b)] || 0) - (SEVERITY_ORDER[errorSeverity(a)] || 0))[0];
 
   const selectedActionableEvidence = selectedSeverityEvidence.filter((entry) => SEVERITY_ORDER[errorSeverity(entry)] >= SEVERITY_ORDER.medium);
-  const selectedUrgent = selectedApp && !previewMode && (['inactive'].includes(selectedApp.status) || (selectedHighestSeverity && SEVERITY_ORDER[selectedHighestSeverity] >= SEVERITY_ORDER.medium));
+  const selectedUrgent = selectedApp && !previewMode && (selectedApp.status === 'degraded' || (selectedHighestSeverity && SEVERITY_ORDER[selectedHighestSeverity] >= SEVERITY_ORDER.medium));
 
   const fetchCompleteLogs = async (app = selectedApp, minutes = completeLogsMinutes, range = null) => {
     if (!app || !loadCompleteAppErrors) return;
@@ -346,32 +303,32 @@ export default function HealthMonitoring({ apps, summary, checkOne, checkingId, 
           <div className="ad-monitor-banner-title">
             Azure Monitor Integration
             <span className={`ad-monitor-mode ${azureLive ? 'live' : 'preview'}`}>
-              {previewMode ? 'PREVIEW MODE' : azureQueryFailed ? 'QUERY UNAVAILABLE' : azureConnecting ? 'CONNECTING' : 'LIVE'}
+              {previewMode ? 'PREVIEW MODE' : azureQueryFailed ? 'AUTH / QUERY ERROR' : 'LIVE'}
             </span>
           </div>
           <div className="ad-monitor-banner-sub">
             {previewMode
               ? 'Azure is not configured yet. Preview values remain visible until Log Analytics is enabled.'
               : azureQueryFailed
-                ? 'The latest Log Analytics request failed. Previously loaded live data is retained; the dashboard will retry automatically.'
-                : azureConnecting
-                  ? 'Connecting to Azure Monitor / Log Analytics and loading live telemetry.'
-                  : 'Live App Service console logs and HTTP 2xx, 4xx and 5xx events are being read from Azure Monitor / Log Analytics.'}
+                ? 'Log Analytics is configured, but live telemetry cannot be read until the Azure authentication/query error is resolved.'
+                : 'Live App Service console errors and HTTP 5xx events are being read from Azure Monitor / Log Analytics.'}
           </div>
-          {logLoadError && <div className="ad-monitor-note">The latest Log Analytics request failed; the last known live state is retained and the dashboard will retry{logErrorMessage ? `: ${logErrorMessage}` : '.'}</div>}
+          {logLoadError && <div className="ad-monitor-note">Log Analytics is configured, but the latest Azure query failed{logErrorMessage ? `: ${logErrorMessage}` : '.'}</div>}
         </div>
         <div className="ad-monitor-status-grid ad-monitor-status-grid-compact">
-          <div><span className={azureLive ? 'ad-status-dot ok' : 'ad-status-dot off'} />Log Analytics <strong>{previewMode ? 'Not configured' : azureQueryFailed ? 'Query failed' : azureConnecting ? 'Connecting' : 'Connected'}</strong></div>
-          <div><span className={azureLive ? 'ad-status-dot ok' : 'ad-status-dot off'} />Console Logs <strong>{previewMode ? 'Preview' : azureQueryFailed ? 'Unavailable' : azureConnecting ? 'Connecting' : 'Live'}</strong></div>
-          <div><span className={azureLive ? 'ad-status-dot ok' : 'ad-status-dot off'} />HTTP 2xx / 4xx / 5xx <strong>{previewMode ? 'Preview' : azureQueryFailed ? 'Unavailable' : azureConnecting ? 'Connecting' : 'Live'}</strong></div>
-          <div><span className={azureLive ? 'ad-status-dot ok' : 'ad-status-dot off'} />Managed Identity <strong>{previewMode ? 'Pending setup' : azureQueryFailed ? 'Query unavailable' : azureConnecting ? 'Connecting' : 'Active'}</strong></div>
+          <div><span className={azureLive ? 'ad-status-dot ok' : 'ad-status-dot off'} />Log Analytics <strong>{previewMode ? 'Not configured' : azureQueryFailed ? 'Query failed' : 'Connected'}</strong></div>
+          <div><span className={azureLive ? 'ad-status-dot ok' : 'ad-status-dot off'} />Console Logs <strong>{previewMode ? 'Preview' : azureQueryFailed ? 'Unavailable' : 'Live'}</strong></div>
+          <div><span className={azureLive ? 'ad-status-dot ok' : 'ad-status-dot off'} />HTTP 5xx <strong>{previewMode ? 'Preview' : azureQueryFailed ? 'Unavailable' : 'Live'}</strong></div>
+          <div><span className={azureLive ? 'ad-status-dot ok' : 'ad-status-dot off'} />Managed Identity <strong>{previewMode ? 'Pending setup' : azureQueryFailed ? 'Authentication error' : 'Active'}</strong></div>
         </div>
       </div>
 
       <div className="ad-kpi-row ad-health-kpi-row ad-health-kpi-row-compact">
-        <div className="ad-kpi-card ad-health-kpi-healthy"><div className="ad-kpi-label">Available</div><div className="ad-kpi-value g">{summary?.active ?? apps.filter((a) => a.status === 'active').length}</div><div className="ad-kpi-sub">Reachable · no active errors</div></div>
-        <div className="ad-kpi-card ad-health-kpi-unavailable"><div className="ad-kpi-label">Unavailable</div><div className="ad-kpi-value ad-kpi-red">{summary?.inactive ?? apps.filter((a) => a.status === 'inactive').length}</div><div className="ad-kpi-sub">Unreachable or functionality failure</div></div>
-        <div className="ad-kpi-card ad-health-kpi-stopped"><div className="ad-kpi-label">Stopped / Down</div><div className="ad-kpi-value ad-kpi-stopped-value">{summary?.stopped ?? apps.filter((a) => a.status === 'stopped').length}</div><div className="ad-kpi-sub">App Service stopped in Azure</div></div>
+        <div className="ad-kpi-card"><div className="ad-kpi-label">Healthy</div><div className="ad-kpi-value g">{(summary?.active ?? apps.filter((a) => a.status === 'active').length) + (summary?.restricted ?? apps.filter((a) => a.status === 'restricted').length)}</div><div className="ad-kpi-sub">Available / running applications</div></div>
+        <div className="ad-kpi-card ad-kpi-card-degraded"><div className="ad-kpi-label">Degraded</div><div className="ad-kpi-value ad-kpi-orange">{summary?.degraded ?? apps.filter((a) => a.status === 'degraded').length}</div><div className="ad-kpi-sub">Reachable · dependency/error detected</div></div>
+        <div className="ad-kpi-card"><div className="ad-kpi-label">Restricted</div><div className="ad-kpi-value ad-kpi-amber">{summary?.restricted ?? 0}</div><div className="ad-kpi-sub">Authentication / access</div></div>
+        <div className="ad-kpi-card"><div className="ad-kpi-label">Stopped / Down</div><div className="ad-kpi-value ad-kpi-red">{(summary?.stopped ?? 0) + (summary?.inactive ?? 0)}</div><div className="ad-kpi-sub">{summary?.stopped ?? 0} stopped · {summary?.inactive ?? 0} unavailable</div></div>
+        <div className="ad-kpi-card"><div className="ad-kpi-label">Critical Issues</div><div className={`ad-kpi-value ${previewMode ? 'ad-kpi-muted' : 'ad-kpi-red'}`}>{previewMode ? '—' : criticalIssueCount}</div><div className="ad-kpi-sub">{previewMode ? 'Available after Azure setup' : 'Applications requiring urgent action'}</div></div>
       </div>
 
       <div className="ad-health-workspace">
@@ -382,9 +339,10 @@ export default function HealthMonitoring({ apps, summary, checkOne, checkingId, 
               <span>{apps.length} monitored</span>
             </div>
             <div className="ad-health-legend">
-              <span className="healthy">● Available</span>
-              <span className="unavailable">● Unavailable</span>
-              <span className="stopped">● Stopped / Down</span>
+              <span className="healthy">● Healthy</span>
+              <span className="degraded">● Degraded</span>
+              <span className="restricted">● Restricted</span>
+              <span className="down">● Stopped / Down</span>
             </div>
           </div>
 
@@ -398,16 +356,14 @@ export default function HealthMonitoring({ apps, summary, checkOne, checkingId, 
             <span>Action</span>
           </div>
 
-          <div className="ad-health-list" tabIndex={0} aria-label="Scrollable list of monitored applications">
+          <div className="ad-health-list">
             {apps.map((app, appIndex) => {
               const badge = statusBadge(app.status);
               const liveErrors = errorMap[app.id] || [];
               const sampleErrors = previewMode && appIndex % 3 === 0 ? PREVIEW_ERRORS : [];
-              const appSeverity = previewMode ? (sampleErrors.length ? 'medium' : null) : ((['inactive'].includes(app.status) && app.dependencyHealth?.status === 'unhealthy') ? 'critical' : highestSeverity(app, liveErrors.length ? liveErrors : (app.azureErrors || [])));
+              const appSeverity = previewMode ? (sampleErrors.length ? 'medium' : null) : ((app.status === 'degraded' && app.dependencyHealth?.status === 'unhealthy') ? 'critical' : highestSeverity(app, liveErrors.length ? liveErrors : (app.azureErrors || [])));
               const isSelected = app.id === selectedApp?.id;
               const tone = statusTone(app.status);
-              const probeStatusCode = Number(app.probeStatusCode ?? app.statusCode);
-              const hasProbeStatusCode = Number.isFinite(probeStatusCode) && probeStatusCode > 0;
 
               return (
                 <div
@@ -426,15 +382,17 @@ export default function HealthMonitoring({ apps, summary, checkOne, checkingId, 
                     </div>
                   </div>
                   <div className="ad-health-status-cell">
-                    <span className={badge.cls} title={badge.sub}>● {badge.label}</span>
+                    {app.status === 'restricted' ? (
+                      <div className="ad-health-status-pair" title="Application is reachable; authentication/access is restricted">
+                        <span className="ad-health-state-chip healthy">● Healthy</span>
+                        <span className="ad-health-state-chip access">Access restricted</span>
+                      </div>
+                    ) : (
+                      <span className={badge.cls}>● {badge.label}</span>
+                    )}
                   </div>
                   <div className="ad-health-response">
                     <strong>{app.latencyMs != null ? `${app.latencyMs} ms` : '—'}</strong>
-                    <small>
-                      {hasProbeStatusCode
-                        ? `HTTP ${probeStatusCode}`
-                        : app.status === 'inactive' ? 'No HTTP response' : ''}
-                    </small>
                   </div>
                   <div className="ad-health-row-meta">
                     <strong>{timeAgo(app.lastChecked)}</strong>
@@ -449,9 +407,12 @@ export default function HealthMonitoring({ apps, summary, checkOne, checkingId, 
                   </div>
                   <div className="ad-health-row-action">
                     {(() => {
-                      const needsInvestigation = Boolean(
+                      // HTTP 401/403 means the app responded and is reachable. Treat it as
+                      // healthy-but-restricted and keep the normal Open action.
+                      const isHealthyRestricted = app.status === 'restricted';
+                      const needsInvestigation = !isHealthyRestricted && Boolean(
                         app.actionRequired ||
-                        ['stopped', 'inactive'].includes(app.status) ||
+                        ['degraded', 'stopped', 'inactive', 'monitoring_error'].includes(app.status) ||
                         ['critical', 'high', 'medium'].includes(appSeverity)
                       );
                       return (
@@ -463,11 +424,7 @@ export default function HealthMonitoring({ apps, summary, checkOne, checkingId, 
                             if (needsInvestigation) {
                               setSelectedId(app.id);
                               if (checkOne && checkingId !== app.id) {
-                                Promise.resolve(checkOne(app.id)).finally(() => {
-                                  if (onOpenApp && app.launchUrl) onOpenApp(app);
-                                });
-                              } else if (onOpenApp && app.launchUrl) {
-                                onOpenApp(app);
+                                checkOne(app.id);
                               }
                             } else if (onOpenApp) {
                               onOpenApp(app);
@@ -503,7 +460,6 @@ export default function HealthMonitoring({ apps, summary, checkOne, checkingId, 
                 <div><span>Last error</span><strong title={friendlyLastError(selectedApp)}>{friendlyLastError(selectedApp)}</strong></div>
                 <div><span>Action</span><strong className={selectedApp.actionRequired ? 'danger' : 'ok'}>{friendlyAction(selectedApp)}</strong></div>
               </div>
-              {selectedApp.monitoringNote && <div className="ad-monitor-note" role="status">{selectedApp.monitoringNote}</div>}
 
               <div className="ad-azure-section ad-azure-section-detail">
                 <div className="ad-azure-section-head">
@@ -528,7 +484,7 @@ export default function HealthMonitoring({ apps, summary, checkOne, checkingId, 
                   </div>
                   <div className="ad-azure-latest-issue">
                     <span>Latest / retained issue</span>
-                    <strong>{selectedHighestEvidence ? (issueTitle(selectedHighestEvidence, selectedApp) || 'Application issue') : (['inactive'].includes(selectedApp?.status) ? friendlyLastError(selectedApp) : '—')}</strong>
+                    <strong>{selectedHighestEvidence ? (issueTitle(selectedHighestEvidence, selectedApp) || 'Application issue') : (selectedApp?.status === 'degraded' ? friendlyLastError(selectedApp) : '—')}</strong>
                     <small>{selectedHighestEvidence?.TimeGenerated || selectedHighestEvidence?.timeGenerated ? timeAgo(selectedHighestEvidence.TimeGenerated || selectedHighestEvidence.timeGenerated) : ''}</small>
                   </div>
                 </div>
@@ -554,7 +510,7 @@ export default function HealthMonitoring({ apps, summary, checkOne, checkingId, 
                   </div>
                 )}
 
-                {azureLive && (selectedDependencies.length > 0 || ['inactive'].includes(selectedApp.status)) && (
+                {azureLive && (selectedDependencies.length > 0 || selectedApp.status === 'degraded') && (
                   <div className="ad-dependency-health">
                     <div className="ad-dependency-health-title">Dependency health</div>
                     <div className="ad-dependency-chips">
@@ -562,14 +518,14 @@ export default function HealthMonitoring({ apps, summary, checkOne, checkingId, 
                         <span key={dep} className="ad-dependency-chip failing">● {dep} · Unhealthy</span>
                       ))}
                     </div>
-                    <div className="ad-dependency-note">An application or dependency error means the full application functionality is unavailable.</div>
+                    <div className="ad-dependency-note">Application URL may still return HTTP 200. Dependency/log failures are therefore classified as <strong>Degraded</strong> and escalated separately from a full outage.</div>
                   </div>
                 )}
 
                 {azureLive && selectedApp.lastNotification && (
                   <div className={`ad-owner-notification ${selectedApp.lastNotification.sent ? 'sent' : 'pending'}`}>
                     <strong>{selectedApp.lastNotification.sent ? '✓ Owner alert sent' : '◷ Owner alert queued / Azure Monitor delivery'}</strong>
-                    <span>{selectedApp.ownerEmail || 'Owner email not configured'}{formatCcRecipients(selectedApp.lastNotification?.cc) ? ` · CC ${formatCcRecipients(selectedApp.lastNotification.cc)}` : ''}</span>
+                    <span>{selectedApp.ownerEmail || 'Owner email not configured'}{selectedApp.lastNotification.cc?.length ? ` · CC ${selectedApp.lastNotification.cc.join(', ')}` : ''}</span>
                   </div>
                 )}
 
@@ -599,14 +555,10 @@ export default function HealthMonitoring({ apps, summary, checkOne, checkingId, 
                 )}
 
                 {!previewMode && selectedErrorCount === 0 && (
-                  <div className={`ad-no-errors${selectedUrgent ? ' neutral' : ''}`}>
-                    {selectedApp?.status === 'stopped'
-                      ? 'No new log entries in this time range. Azure confirms the App Service is stopped.'
-                      : ['inactive'].includes(selectedApp?.status) && selectedApp?.dependencyIncidentLatched
-                        ? 'No new log entries in the last 60 minutes. The unresolved incident above is retained until recovery is verified.'
-                        : selectedUrgent
-                          ? 'No new log entries in this time range. The health issue is based on the monitoring evidence above.'
-                          : 'No Azure Monitor errors detected in the selected time range.'}
+                  <div className="ad-no-errors">
+                    {selectedApp?.status === 'degraded'
+                      ? '● No new Azure Monitor errors in the current 60-minute window. The unresolved incident evidence above is retained until recovery is verified.'
+                      : '● No Azure Monitor errors detected in the selected time window.'}
                   </div>
                 )}
               </div>
@@ -707,11 +659,7 @@ export default function HealthMonitoring({ apps, summary, checkOne, checkingId, 
             <div className="ad-log-modal-summary">
               <span><strong>{completeLogs.length}</strong> retrieved</span>
               <span><strong>{filteredCompleteLogs.length}</strong> shown</span>
-              <span>Exports include filtered results from up to 500 retrieved records. Narrow the time range or use Azure Log Analytics for broader searches.</span>
-              <div className="ad-log-export-actions">
-                <button type="button" className="ad-log-export-btn" onClick={() => downloadCompleteLogs('csv', selectedApp, filteredCompleteLogs)} disabled={!filteredCompleteLogs.length || completeLogsLoading}>Export CSV</button>
-                <button type="button" className="ad-log-export-btn" onClick={() => downloadCompleteLogs('json', selectedApp, filteredCompleteLogs)} disabled={!filteredCompleteLogs.length || completeLogsLoading}>Export JSON</button>
-              </div>
+              <span>Maximum 500 records per query</span>
             </div>
 
             <div className="ad-log-table-wrap">
@@ -744,13 +692,7 @@ export default function HealthMonitoring({ apps, summary, checkOne, checkingId, 
                         </td>
                         <td>{dependencyFromError(entry) || 'Application'}</td>
                         <td><span className={`ad-log-severity ${String(entry.Level || 'unknown').toLowerCase()}`}>{entry.Level || 'Unknown'}</span></td>
-                        <td className="ad-log-message-cell">
-                          <pre>{entry.Message || '—'}</pre>
-                          <details className="ad-log-record-details">
-                            <summary>Full event record</summary>
-                            <pre>{JSON.stringify(entry, null, 2)}</pre>
-                          </details>
-                        </td>
+                        <td className="ad-log-message-cell"><pre>{entry.Message || '—'}</pre></td>
                       </tr>
                     ))}
                   </tbody>
