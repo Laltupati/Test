@@ -9,7 +9,7 @@ const start = source.indexOf('async function getCostIntelligence(');
 const end = source.indexOf('\nasync function getCostSummary(', start);
 assert.ok(start >= 0 && end > start);
 
-function createCostReader(savedSnapshot = null, failedRefresh = null) {
+function createCostReader(savedSnapshot = null, failedRefresh = null, throttleMs = 0) {
   const scheduled = [];
   const backgroundCostResults = new Map();
   if (failedRefresh) backgroundCostResults.set('background-query:2025-12-01|2026-11-30', failedRefresh);
@@ -27,6 +27,7 @@ function createCostReader(savedSnapshot = null, failedRefresh = null) {
     findCachedCostSnapshot: () => savedSnapshot,
     scheduleBackgroundCostRefresh: (...args) => scheduled.push(args),
     staleCostSnapshot: data => ({ ...data, stale: true, partial: true }),
+    throttleRemainingMs: () => throttleMs,
     cache: { set() {} },
   };
   vm.runInNewContext(`${source.slice(start, end)}\nthis.getCostIntelligence = getCostIntelligence;`, sandbox);
@@ -58,6 +59,7 @@ test('completed background cost failures are returned with the Azure reason inst
       configured: true,
       costAvailable: false,
       costRefreshPending: false,
+      throttled: true,
       period: { startDate: '2025-12-01', endDate: '2026-11-30' },
       warnings: [error],
       retryAfterSeconds: 60,
@@ -67,11 +69,28 @@ test('completed background cost failures are returned with the Azure reason inst
     startDate: '2025-12-01',
     endDate: '2026-11-30',
     backgroundCostRefreshOnly: true,
+    force: true,
   });
 
   assert.equal(result.costRefreshPending, false);
   assert.match(result.warnings[0], /HTTP 403 Forbidden/);
   assert.ok(result.retryAfterSeconds > 0);
+  assert.equal(scheduled.length, 0);
+});
+
+test('a subscription throttle cooldown blocks forced queries for new date ranges', async () => {
+  const { getCostIntelligence, scheduled } = createCostReader(null, null, 300000);
+  const result = await getCostIntelligence([], {
+    startDate: '2026-12-01',
+    endDate: '2026-12-15',
+    backgroundCostRefreshOnly: true,
+    force: true,
+  });
+
+  assert.equal(result.costAvailable, false);
+  assert.equal(result.costRefreshPending, false);
+  assert.equal(result.throttled, true);
+  assert.equal(result.retryAfterSeconds, 300);
   assert.equal(scheduled.length, 0);
 });
 

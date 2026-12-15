@@ -1802,10 +1802,37 @@ async function getCostIntelligence(useCases = [], options = {}) {
     const failedRetryMs = failedRefresh
       ? Math.max(0, Number(failedRefresh.result.retryAfterSeconds || 60) * 1000 - (Date.now() - failedRefresh.at))
       : 0;
+    const throttleMs = throttleRemainingMs();
+    if (throttleMs > 0 && !backgroundCostRefreshes.has(refreshKey) && !failedRefresh?.result.costDetailsPending) {
+      const retryAfterSeconds = Math.ceil(throttleMs / 1000);
+      const cooldownWarning = 'Azure Cost Management requests are paused during the subscription-wide throttle cooldown.';
+      if (saved) {
+        return {
+          ...staleCostSnapshot(saved.data),
+          costRefreshPending: false,
+          throttled: true,
+          retryAfterSeconds,
+          warnings: [...new Set([...(saved.data.warnings || []), cooldownWarning])],
+        };
+      }
+      return {
+        configured: true,
+        period: { startDate: period.startDate, endDate: period.endDate, days: period.days, label: period.label },
+        costAvailable: false,
+        costRefreshPending: false,
+        costDetailsPending: false,
+        throttled: true,
+        retryAfterSeconds,
+        totalCost: null,
+        currency: 'USD',
+        sourceStatus: { cost: 'unavailable', daily: 'unavailable', distributions: 'unavailable' },
+        warnings: [...new Set([...(failedRefresh?.result.warnings || []), cooldownWarning])],
+      };
+    }
     if (saved) {
       const ageMs = Date.now() - Date.parse(saved.data.asOf);
       const refreshInFlight = backgroundCostRefreshes.has(refreshKey);
-      if (!options.force && failedRefresh && failedRetryMs > 0 && !refreshInFlight) {
+      if (failedRefresh && failedRetryMs > 0 && !refreshInFlight) {
         return {
           ...staleCostSnapshot(saved.data),
           costRefreshPending: false,
@@ -1838,7 +1865,7 @@ async function getCostIntelligence(useCases = [], options = {}) {
       return snapshot;
     }
 
-    if (!options.force && failedRefresh && failedRetryMs > 0 && !backgroundCostRefreshes.has(refreshKey)) {
+    if (failedRefresh && failedRetryMs > 0 && !backgroundCostRefreshes.has(refreshKey)) {
       return { ...failedRefresh.result, retryAfterSeconds: Math.ceil(failedRetryMs / 1000) };
     }
 

@@ -211,7 +211,7 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
   const refresh = (force=true) => reloadCost?.({ startDate, endDate, force, includeLlmBilling: dashboard === 'llm' });
   const apply = () => {
     if (!isWithinCostRangeLimit(startDate, endDate)) return;
-    reloadCost?.({ startDate, endDate, force: true, includeLlmBilling: dashboard === 'llm' });
+    reloadCost?.({ startDate, endDate, force: false, includeLlmBilling: dashboard === 'llm' });
   };
   const selectDashboard = next => {
     setDashboard(next);
