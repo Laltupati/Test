@@ -94,6 +94,33 @@ test('a subscription throttle cooldown blocks forced queries for new date ranges
   assert.equal(scheduled.length, 0);
 });
 
+test('repeated Cost Management 429s persist an exponential cooldown', () => {
+  const throttleStart = source.indexOf('function isCostThrottleError(');
+  const throttleEnd = source.indexOf('\nfunction cleanAzureError(', throttleStart);
+  assert.ok(throttleStart >= 0 && throttleEnd > throttleStart);
+  let persisted = 0;
+  const sandbox = {
+    costThrottleUntil: 0,
+    costThrottleFailureCount: 0,
+    COST_THROTTLE_COOLDOWN_MS: 5 * 60 * 1000,
+    COST_THROTTLE_BACKOFF_MAX_MS: 24 * 60 * 60 * 1000,
+    persistThrottleState: () => { persisted += 1; },
+  };
+  vm.runInNewContext(`${source.slice(throttleStart, throttleEnd)}\nthis.mark = markCostThrottled; this.remaining = throttleRemainingMs; this.reset = resetCostThrottle;`, sandbox);
+
+  sandbox.mark();
+  const firstDelay = sandbox.remaining();
+  sandbox.mark();
+  const secondDelay = sandbox.remaining();
+
+  assert.ok(firstDelay >= 5 * 60 * 1000 - 100);
+  assert.ok(secondDelay >= 10 * 60 * 1000 - 100);
+  assert.equal(persisted, 2);
+  sandbox.reset();
+  assert.equal(sandbox.remaining(), 0);
+  assert.equal(persisted, 3);
+});
+
 test('a failed background cost query returns before starting resource inventory', async () => {
   let inventoryCalls = 0;
   const sandbox = {

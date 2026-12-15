@@ -21,6 +21,7 @@ test('primary Azure cost data is cached before resource inventory finishes', () 
     roundPct: value => Math.round(Number(value) * 10) / 10,
     normalizeCostDate: value => String(value).slice(0, 10),
     mergeDailyTrend: rows => rows.flat(),
+    throttleRemainingMs: () => 0,
   };
   vm.runInNewContext(`${source.slice(start, end)}\nthis.cachePrimaryCostSnapshot = cachePrimaryCostSnapshot;`, sandbox);
 
@@ -31,9 +32,12 @@ test('primary Azure cost data is cached before resource inventory finishes', () 
     label: '2026-11-01 to 2026-11-02',
   };
   sandbox.cachePrimaryCostSnapshot('cost-key', period, ['app-rg'], true, {
-    source: 'subscription-compact-query',
+    source: 'subscription-daily-rollup',
+    costAvailable: true,
+    resourceDetailsAvailable: true,
     totalCost: 17.5,
     currency: 'USD',
+    availableThrough: '2026-11-02',
     groupTotals: [{ name: 'app-rg', amount: 17.5 }],
     dailyRows: [
       { date: '2026-11-01', amount: 8, currency: 'USD' },
@@ -47,7 +51,7 @@ test('primary Azure cost data is cached before resource inventory finishes', () 
   assert.equal(snapshot.costRefreshPending, true);
   assert.equal(snapshot.dailyCost.length, 2);
   assert.equal(snapshot.partial, true);
-  assert.equal(snapshot.costQuerySource, 'subscription-compact-query');
+  assert.equal(snapshot.costQuerySource, 'subscription-daily-rollup');
   assert.equal(successful.get('cost-key'), snapshot);
   assert.equal(persisted.length, 1);
 });

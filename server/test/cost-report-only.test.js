@@ -27,7 +27,8 @@ test('report-only cost loading reads the Azure Cost Details report without a liv
   const report = { costAvailable: true, source: 'cost-details-report', totalCost: 42, costRows: [], dailyRows: [] };
   const loadCostRows = createLoader(report);
 
-  assert.equal(await loadCostRows([], { startDate: '2026-12-01', endDate: '2026-12-14' }, true, { costReportOnly: true }), report);
+  const result = await loadCostRows([], { startDate: '2026-12-01', endDate: '2026-12-14' }, true, { costReportOnly: true });
+  assert.deepEqual(JSON.parse(JSON.stringify(result)), { ...report, resourceDetailsAvailable: true });
 });
 
 test('report-only cost loading preserves pending report retry information', async () => {

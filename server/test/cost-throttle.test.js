@@ -29,28 +29,35 @@ test('Azure throttle diagnostics include the response reason and request ID', ()
   assert.match(message, /about 2 minutes/);
 });
 
-test('a local throttle cooldown uses the Cost Details fallback instead of returning no data', async () => {
+test('a local throttle cooldown serves cached daily-rollup totals without another Cost Management query', async () => {
   const start = source.indexOf('async function loadCostRows(');
   const end = source.indexOf('\nasync function queryCostByResource(', start);
   assert.ok(start >= 0 && end > start);
+  let costQueryCalls = 0;
   let fallbackCalls = 0;
   const sandbox = {
-    querySubscriptionCostSnapshot: async () => {
-      const error = new Error('cooldown');
-      error.status = 429;
-      error.code = 'COST_THROTTLED';
-      throw error;
-    },
+    loadMonthlyCostTrend: async () => ({
+      available: true,
+      refreshed: false,
+      stale: true,
+      throttled: true,
+      retryAfterSeconds: 117,
+      rollupPeriod: { startDate: '2025-11-30', endDate: '2026-11-30' },
+      dailyRows: [{ date: '2026-01-01', resourceGroup: 'rg-a', amount: 42, currency: 'USD' }],
+      monthlyCostTrend: { ready: true },
+      asOf: '2026-11-30T12:00:00.000Z',
+      snapshot: { currency: 'USD', period: { startDate: '2025-11-30', endDate: '2026-11-30' } },
+    }),
+    querySubscriptionCostSnapshot: async () => { costQueryCalls += 1; throw new Error('unexpected Cost Management query'); },
     isCostThrottleError: error => Number(error?.status) === 429,
-    cleanAzureError: () => 'The request was skipped during the server-side throttle cooldown.',
+    cleanAzureError: () => 'throttled',
     throttleRemainingMs: () => 117000,
-    defaultMonthlyCostTrendPeriod: () => ({ startDate: '2026-07-01', endDate: '2026-12-14' }),
+    COST_DAILY_ROLLUP_REFRESH_MS: 24 * 60 * 60 * 1000,
+    rgKey: value => String(value || '').toLowerCase(),
+    round2: value => Math.round((Number(value) || 0) * 100) / 100,
     tryCostDetailsReportFallback: async () => {
       fallbackCalls += 1;
-      return {
-        costRows: [], dailyRows: [], groupTotals: [], totalCost: 42,
-        source: 'cost-details-report', costAvailable: true, warnings: [],
-      };
+      return { costAvailable: false };
     },
   };
   vm.runInNewContext(`${source.slice(start, end)}\nthis.loadCostRows = loadCostRows;`, sandbox);
@@ -60,10 +67,13 @@ test('a local throttle cooldown uses the Cost Details fallback instead of return
     endDate: '2026-11-30',
   }, true);
 
-  assert.equal(result.source, 'cost-details-report');
+  assert.equal(result.source, 'subscription-daily-rollup');
   assert.equal(result.costAvailable, true);
   assert.equal(result.totalCost, 42);
-  assert.equal(fallbackCalls, 1);
+  assert.equal(result.throttled, true);
+  assert.equal(result.retryAfterSeconds, 117);
+  assert.equal(costQueryCalls, 0);
+  assert.equal(fallbackCalls, 0);
 });
 
 test('Cost Details fallback splits cross-month ranges and reuses completed month reports', async () => {
@@ -113,8 +123,9 @@ test('LLM meter queries run only when the LLM billing view is requested', async 
   assert.ok(start >= 0 && end > start);
   let queryCalls = 0;
   const sandbox = {
-    sleep: async () => {},
     throttleRemainingMs: () => 0,
+    COST_DAILY_ROLLUP_REFRESH_MS: 24 * 60 * 60 * 1000,
+    persistDailyCostCache() {},
     querySubscriptionLlmMeterCost: async () => {
       queryCalls += 1;
       return [{ meter: 'token-meter' }];
@@ -122,7 +133,7 @@ test('LLM meter queries run only when the LLM billing view is requested', async 
   };
   vm.runInNewContext(`${source.slice(start, end)}\nthis.loadLlmMeterRows = loadLlmMeterRows;`, sandbox);
 
-  const costLoad = { detailRows: [], throttled: false };
+  const costLoad = { rollupSnapshot: {}, dailyRollupRefreshed: true, throttled: false };
   const period = { startDate: '2026-12-01', endDate: '2026-12-14' };
   const resourceViewRows = await sandbox.loadLlmMeterRows([], period, false, costLoad, {});
   const llmViewRows = await sandbox.loadLlmMeterRows([], period, false, costLoad, { includeLlmBilling: true });
