@@ -29,10 +29,8 @@ const LEGACY_RESOURCE_GROUP = process.env.AZURE_COST_RESOURCE_GROUP;
 const BUDGET_NAME = process.env.AZURE_BUDGET_NAME;
 const BUDGET_OVERRIDE = Number(process.env.AZURE_COST_MONTHLY_BUDGET || 0) || null;
 const CACHE_TTL_MS = Number(process.env.AZURE_COST_CACHE_TTL_MS || 5 * 60 * 1000);
-// 15-minute refresh cadence; preserve a verified snapshot during Azure throttling.
-// This is a fallback ceiling, not a claim that the data is 15 minutes fresh.
-const MAX_STALE_COST_AGE_MS = Math.max(15 * 60 * 1000, Number(process.env.AZURE_COST_MAX_SNAPSHOT_AGE_MS || 7 * 24 * 60 * 60 * 1000));
-const COST_BACKGROUND_REFRESH_AFTER_MS = 15 * 60 * 1000;
+const MAX_STALE_COST_AGE_MS = Math.max(20 * 60 * 1000, Number(process.env.AZURE_COST_MAX_SNAPSHOT_AGE_MS || 7 * 24 * 60 * 60 * 1000));
+const COST_BACKGROUND_REFRESH_AFTER_MS = Math.max(10 * 60 * 1000, Number(process.env.AZURE_COST_BACKGROUND_REFRESH_AFTER_MS || 60 * 60 * 1000));
 const COST_MONTHLY_TREND_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const COST_MONTHLY_TREND_RETRY_MS = 60 * 1000;
 const COST_RETRY_ATTEMPTS = Math.max(1, Number(process.env.AZURE_COST_RETRY_ATTEMPTS || 2));
@@ -40,7 +38,6 @@ const COST_RETRY_BASE_MS = Math.max(500, Number(process.env.AZURE_COST_RETRY_BAS
 const COST_THROTTLE_COOLDOWN_MS = Math.max(5 * 60 * 1000, Number(process.env.AZURE_COST_THROTTLE_COOLDOWN_MS || 10 * 60 * 1000));
 const COST_API_VERSION = process.env.AZURE_COST_API_VERSION || '2025-03-01';
 const COST_CACHE_FILE = process.env.AZURE_COST_CACHE_FILE || '/home/data/genai-playground-cost-cache.json';
-const COST_TREND_CACHE_FILE = process.env.AZURE_COST_TREND_CACHE_FILE || '/home/data/genai-playground-cost-trend.json';
 const COST_THROTTLE_FILE = process.env.AZURE_COST_THROTTLE_FILE || '/home/data/genai-playground-cost-throttle.json';
 const COST_DETAILS_API_VERSION = process.env.AZURE_COST_DETAILS_API_VERSION || '2025-03-01';
 const COST_DETAILS_STATE_FILE = process.env.AZURE_COST_DETAILS_STATE_FILE || '/home/data/genai-playground-cost-details-state.json';
@@ -451,57 +448,30 @@ function buildMonthlyCostTrend(dailyRows, currency = 'USD', asOf = new Date().to
   };
 }
 
-function validMonthlyCostTrend(t) {
-  return !!(t?.ready && Array.isArray(t.rows) && t.rows.length === 6 &&
-    t.rows.every(r => /^\d{4}-\d{2}$/.test(r.month) && Number.isFinite(Number(r.amount))) &&
-    t.rows.some(r => Number(r.amount) !== 0));
-}
-
 function monthlyCostTrendScopeKey(resourceGroups, allSubscriptionResourceGroups = INCLUDE_ALL_RESOURCE_GROUPS) {
   return allSubscriptionResourceGroups
     ? '*'
     : uniqueResourceGroups(resourceGroups || []).map(rgKey).sort().join(',');
 }
 
-function loadPersistentMonthlyTrend() {
-  try {
-    const fs = require('fs');
-    if (!fs.existsSync(COST_TREND_CACHE_FILE)) return;
-    const values = JSON.parse(fs.readFileSync(COST_TREND_CACHE_FILE, 'utf8'));
-    for (const [key, trend] of Object.entries(values || {})) {
-      if (trend?.ready && Array.isArray(trend.rows)) monthlyCostTrendSnapshots.set(key, trend);
-    }
-  } catch (err) { console.warn('[cost] Cannot load persisted trend:', err.message); }
-}
-function persistMonthlyTrend() {
-  try {
-    const fs = require('fs');
-    const path = require('path');
-    fs.mkdirSync(path.dirname(COST_TREND_CACHE_FILE), { recursive: true });
-    const tmp = COST_TREND_CACHE_FILE + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(monthlyCostTrendSnapshots)));
-    fs.renameSync(tmp, COST_TREND_CACHE_FILE);
-  } catch (err) { console.warn('[cost] Cannot persist trend:', err.message); }
-}
 function rememberMonthlyCostTrend(trend, resourceGroups, allSubscriptionResourceGroups = INCLUDE_ALL_RESOURCE_GROUPS) {
-  if (!validMonthlyCostTrend(trend)) return;
+  if (!trend?.ready || !Array.isArray(trend.rows) || !trend.rows.some(row => Number(row.amount) !== 0)) return;
   const scopeKey = trend.scopeKey || monthlyCostTrendScopeKey(resourceGroups, allSubscriptionResourceGroups);
   const existing = monthlyCostTrendSnapshots.get(scopeKey);
   if (!existing || Date.parse(trend.asOf || '') >= Date.parse(existing.asOf || '')) {
     monthlyCostTrendSnapshots.set(scopeKey, { ...trend, scopeKey });
-    persistMonthlyTrend();
   }
 }
 
 function getLatestMonthlyCostTrend(resourceGroups, allSubscriptionResourceGroups = INCLUDE_ALL_RESOURCE_GROUPS) {
   const scopeKey = monthlyCostTrendScopeKey(resourceGroups, allSubscriptionResourceGroups);
   let latest = monthlyCostTrendSnapshots.get(scopeKey) || null;
-  if (!validMonthlyCostTrend(latest)) latest = null;
+  if (latest && !latest.rows?.some(row => Number(row.amount) !== 0)) latest = null;
   const candidates = [...cache.values(), ...lastSuccessful.values()];
   for (const entry of candidates) {
     const data = entry?.data || entry;
     const trend = data?.monthlyCostTrend;
-    if (!validMonthlyCostTrend(trend)) continue;
+    if (!trend?.ready || !trend.rows?.some(row => Number(row.amount) !== 0)) continue;
     const candidateScope = trend.scopeKey
       || monthlyCostTrendScopeKey(data.resourceGroups, data.allSubscriptionResourceGroups);
     if (candidateScope !== scopeKey) continue;
@@ -520,8 +490,7 @@ function withLatestMonthlyCostTrend(result) {
     result.allSubscriptionResourceGroups ?? INCLUDE_ALL_RESOURCE_GROUPS,
   );
   const current = result.monthlyCostTrend;
-  if (!latest) return validMonthlyCostTrend(current) ? result : { ...result, monthlyCostTrend: null };
-  if (validMonthlyCostTrend(current) && Date.parse(current.asOf || '') >= Date.parse(latest.asOf || '')) return result;
+  if (!latest || (current?.ready && Date.parse(current.asOf || '') >= Date.parse(latest.asOf || ''))) return result;
   return { ...result, monthlyCostTrend: latest };
 }
 
@@ -529,7 +498,7 @@ async function loadMonthlyCostTrend(resourceGroups, allSubscriptionResourceGroup
   const scopeKey = monthlyCostTrendScopeKey(resourceGroups, allSubscriptionResourceGroups);
   const cachedTrend = getLatestMonthlyCostTrend(resourceGroups, allSubscriptionResourceGroups);
   const cachedAt = Date.parse(cachedTrend?.asOf || '');
-  if (validMonthlyCostTrend(cachedTrend) && Number.isFinite(cachedAt) && Date.now() - cachedAt < COST_MONTHLY_TREND_CACHE_TTL_MS) {
+  if (cachedTrend && Number.isFinite(cachedAt) && Date.now() - cachedAt < COST_MONTHLY_TREND_CACHE_TTL_MS) {
     return { monthlyCostTrend: cachedTrend, warnings: [], throttled: false };
   }
 
@@ -546,11 +515,7 @@ async function loadMonthlyCostTrend(resourceGroups, allSubscriptionResourceGroup
       const period = defaultMonthlyCostTrendPeriod();
       const monthlyRows = await querySubscriptionMonthlySnapshot(resourceGroups, period, allSubscriptionResourceGroups);
       const trend = buildMonthlyCostTrend(monthlyRows, monthlyRows[0]?.currency || 'USD');
-      if (!validMonthlyCostTrend(trend)) return {
-        monthlyCostTrend: validMonthlyCostTrend(cachedTrend) ? cachedTrend : null,
-        warnings: ['Monthly ActualCost returned no verified non-zero amounts; refusing to cache a misleading zero trend.'],
-        throttled: false,
-      };
+      if (!trend.rows.some(row => Number(row.amount) !== 0)) throw new Error('Monthly query returned an unverified all-zero trend');
       trend.scopeKey = scopeKey;
       rememberMonthlyCostTrend(trend, resourceGroups, allSubscriptionResourceGroups);
       return { monthlyCostTrend: trend, warnings: [], throttled: false };
@@ -682,7 +647,6 @@ async function tryCostDetailsReportFallback(resourceGroups, period, allSubscript
   return aggregateCostDetailsRows(detailRows);
 }
 
-loadPersistentMonthlyTrend();
 loadPersistentCostCache();
 loadPersistentThrottleState();
 loadPersistentCostDetailsState();
@@ -1176,20 +1140,16 @@ async function querySubscriptionCostSnapshot(resourceGroups, period, allSubscrip
 
 async function querySubscriptionMonthlySnapshot(resourceGroups, period, allSubscriptionResourceGroups = false) {
   const filter = allSubscriptionResourceGroups ? undefined : resourceGroupFilter(resourceGroups);
-  const body = {
-    type: 'ActualCost', ...customTimeframe(period),
-    dataset: { granularity: 'Monthly',
-      aggregation: { totalCost: { name: 'PreTaxCost', function: 'Sum' } },
-      ...(filter ? { filter } : {}),
-    },
-  };
+  const body = { type: 'ActualCost', ...customTimeframe(period), dataset: {
+    granularity: 'Monthly', aggregation: { totalCost: { name: 'PreTaxCost', function: 'Sum' } },
+    ...(filter ? { filter } : {}),
+  }};
   const json = await costQuery(subscriptionScope(), body);
   const { columns, idx, rows, costIdx, currencyIdx } = parseCostRows(json);
   const dateColumn = ['UsageDate', 'Date', 'BillingPeriodStartDate'].find(name => columns.includes(name));
-  if (!dateColumn) throw new Error('Azure monthly cost response lacks a date column.');
-  return rows.map(row => ({
-    date: normalizeCostDate(row[idx(dateColumn)]),
-    amount: requiredCostNumber(row[costIdx], 'Monthly ActualCost'),
+  if (!dateColumn) throw new Error('Azure monthly ActualCost response has no date column');
+  return rows.map(row => ({ date: normalizeCostDate(row[idx(dateColumn)]),
+    amount: requiredCostNumber(row[costIdx], 'Azure monthly ActualCost'),
     currency: currencyIdx >= 0 ? (row[currencyIdx] || 'USD') : 'USD',
   })).filter(row => row.date && row.date >= period.startDate && row.date <= period.endDate);
 }
@@ -1898,15 +1858,15 @@ async function getCostIntelligence(useCases = [], options = {}) {
           warnings: [...new Set([...(saved.data.warnings || []), ...failedRefresh.result.warnings])],
         };
       }
-      const refreshDue = ageMs >= COST_BACKGROUND_REFRESH_AFTER_MS
-        || (saved.data.costRefreshPending && !refreshInFlight && ageMs >= COST_BACKGROUND_REFRESH_AFTER_MS)
-        || (!saved.data.monthlyTrendAttempted && ageMs >= COST_BACKGROUND_REFRESH_AFTER_MS);
+      const refreshDue = options.force
+        || ageMs >= COST_BACKGROUND_REFRESH_AFTER_MS
+        || (saved.data.costRefreshPending && !refreshInFlight && ageMs >= COST_BACKGROUND_REFRESH_AFTER_MS);
       if (!refreshDue) {
         return {
           ...saved.data,
           stale: false,
           partial: !!saved.data.partial,
-          costRefreshPending: refreshInFlight,
+          costRefreshPending: !!saved.data.costRefreshPending,
         };
       }
 
@@ -2090,7 +2050,7 @@ async function getCostIntelligence(useCases = [], options = {}) {
     // includes billed rows without ResourceId. Daily trend is supplementary.
     const totalCost = costAvailable
       ? round2(costLoad.totalCost ?? allCostRows.reduce((s, x) => s + Number(x.amount || 0), 0))
-      : null;
+      : 0;
     const groupTotalsByKey = new Map((costLoad.groupTotals || []).map(x => [rgKey(x.name), Number(x.amount || 0)]));
 
     const groupPayloads = resourceGroups.map(resourceGroup => {

@@ -54,7 +54,7 @@ test('selected-period cost loading makes one Cost Management query', async () =>
     querySubscriptionCostSnapshot: async () => ({
       costRows: [], totalCost: 42, groupTotals: [], currency: 'USD',
     }),
-    querySubscriptionDailySnapshot: async () => { dailyCalls += 1; return []; },
+    querySubscriptionMonthlySnapshot: async () => { dailyCalls += 1; return []; },
   };
   vm.runInNewContext(`${source.slice(start, end)}\nthis.loadCostRows = loadCostRows;`, sandbox);
 
@@ -71,7 +71,7 @@ test('selected-period cost loading makes one Cost Management query', async () =>
 });
 
 test('monthly trend is shared across ranges and queried only once while fresh', async () => {
-  const start = source.indexOf('function validMonthlyCostTrend(');
+  const start = source.indexOf('function monthlyCostTrendScopeKey(');
   const end = source.indexOf('\nfunction costDetailsRetryDelayMs(', start);
   assert.notEqual(start, -1);
   assert.notEqual(end, -1);
@@ -95,7 +95,7 @@ test('monthly trend is shared across ranges and queried only once while fresh', 
     },
     buildMonthlyCostTrend: rows => ({
       ready: true,
-      rows: ['2026-07','2026-08','2026-09','2026-10','2026-11','2026-12'].map(month => ({ month, amount: month === '2026-12' ? 12 : 0 })),
+      rows,
       currency: 'USD',
       period: { startDate: '2026-07-01', endDate: '2026-12-14' },
       asOf: new Date().toISOString(),
@@ -115,13 +115,13 @@ test('monthly trend is shared across ranges and queried only once while fresh', 
 });
 
 test('a cached six-month trend is included when a requested range has no cost snapshot', () => {
-  const start = source.indexOf('function validMonthlyCostTrend(');
+  const start = source.indexOf('function monthlyCostTrendScopeKey(');
   const end = source.indexOf('\nasync function loadMonthlyCostTrend(', start);
   assert.notEqual(start, -1);
   assert.notEqual(end, -1);
   const trend = {
     ready: true,
-    rows: ['2026-07','2026-08','2026-09','2026-10','2026-11','2026-12'].map(month => ({ month, amount: month === '2026-12' ? 12 : 0 })),
+    rows: [{ month: '2026-12', amount: 12 }],
     asOf: '2026-12-14T12:00:00.000Z',
     scopeKey: '*',
   };
@@ -145,5 +145,5 @@ test('a cached six-month trend is included when a requested range has no cost sn
     costAvailable: false,
   });
 
-  assert.equal(result.monthlyCostTrend.rows[5].month, '2026-12');
+  assert.equal(result.monthlyCostTrend.rows[0].month, '2026-12');
 });

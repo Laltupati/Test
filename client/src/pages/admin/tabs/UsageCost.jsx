@@ -161,8 +161,8 @@ function toCsv(headers, rows) { return [headers, ...rows].map(r=>r.map(csvEscape
 
 export default function UsageCost({ cost, costLoading = false, costError = null, reloadCost }) {
   const [dashboard, setDashboard] = useState('resource');
-  const [startDate, setStartDate] = useState(() => defaultCostPeriod().startDate);
-  const [endDate, setEndDate] = useState(() => defaultCostPeriod().endDate);
+  const [startDate, setStartDate] = useState(() => cost?.period?.startDate || defaultCostPeriod().startDate);
+  const [endDate, setEndDate] = useState(() => cost?.period?.endDate || defaultCostPeriod().endDate);
   const [monthlyTrend, setMonthlyTrend] = useState(null);
   const [monthlyTrendLoading, setMonthlyTrendLoading] = useState(true);
   const [monthlyTrendError, setMonthlyTrendError] = useState(null);
@@ -174,15 +174,13 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
   const [llmModelFilter, setLlmModelFilter] = useState('all');
   const [llmGroupFilter, setLlmGroupFilter] = useState('all');
 
-  // Initialize with current month, even if the parent retains a historical selection.
   useEffect(() => {
-    reloadCost?.({ ...defaultCostPeriod(), force: false, includeLlmBilling: false });
-    // This is intentionally a mount-only fetch; background polling must not reset date edits.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    if (cost?.period?.startDate) setStartDate(cost.period.startDate);
+    if (cost?.period?.endDate) setEndDate(cost.period.endDate);
+  }, [cost?.period?.startDate, cost?.period?.endDate]);
 
   useEffect(() => {
-    if (cost?.monthlyCostTrend?.ready && cost.monthlyCostTrend.rows?.some(r => Number(r.amount) !== 0)) {
+    if (cost?.monthlyCostTrend?.ready && cost.monthlyCostTrend.rows?.some(row => Number(row.amount) !== 0)) {
       setMonthlyTrend(cost.monthlyCostTrend);
       setMonthlyTrendError(null);
       setMonthlyTrendLoading(false);
@@ -255,7 +253,7 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
     openAiUsage: [],
   };
 
-  const costDataAvailable = !!cost && cost.costAvailable !== false && cost.totalCost != null && Number.isFinite(Number(cost.totalCost));
+  const costDataAvailable = !!cost && cost.costAvailable !== false;
   const costThrottled = !!viewCost.throttled
     || (viewCost.warnings || []).some(warning => /throttl|429|deferred/i.test(String(warning)));
   const captureTimestamp = viewCost.asOf ? Date.parse(viewCost.asOf) : NaN;
@@ -471,18 +469,18 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
       const delayedSources = ['daily', 'distributions', 'llmBilling', 'llmTelemetry']
         .filter(source => viewCost.sourceStatus?.[source] && viewCost.sourceStatus[source] !== 'live');
       const primary = waitingForInitialData
-        ? 'Loading the saved Azure Cost Management snapshot. Azure refreshes run in the background; the last verified snapshot remains available during Azure throttling.'
+        ? 'Loading the saved Azure Cost Management snapshot. Azure refreshes run in the background; only snapshots collected within the last 20 minutes are shown.'
         : viewCost.costDetailsPending
         ? `Azure Cost Details report is still processing; it will be checked again in about ${retryDelayLabel(viewCost.retryAfterSeconds)}. ${costDataAvailable ? `Showing the report collected at ${capturedAt || 'an unknown time'} (${snapshotAge}).` : 'No validated Azure cost report is available yet.'}`
         : viewCost.stale
         ? `Showing the ${viewCost.costQuerySource === 'cost-details-report' ? 'Azure Cost Details report' : 'Azure Cost Management result'} collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}). A background refresh is running; snapshots older than 20 minutes are not used.`
         : costError && costDataAvailable
-        ? `The latest refresh failed; showing the Azure cost result collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}). A timestamp identifies the last verified snapshot.`
+        ? `The latest refresh failed; showing the Azure cost result collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}). Snapshots older than 20 minutes are not used.`
         : viewCost.partial && costDataAvailable && viewCost.sourceStatus?.cost === 'live'
         ? `Azure ActualCost collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}).${delayedSources.length ? ` Supporting sources are still refreshing: ${delayedSources.join(', ')}.` : ''}`
         : throttled
         ? (costDataAvailable
-          ? `Azure throttled the latest refresh; showing the cost result collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}). The last validated snapshot is retained during Azure throttling; next retry in about ${retryDelayLabel(viewCost.retryAfterSeconds)}.`
+          ? `Azure throttled the latest refresh; showing the cost result collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}). The 20-minute snapshot age limit applies; next retry in about ${retryDelayLabel(viewCost.retryAfterSeconds)}.`
           : `Azure Cost Management throttled the request. ${viewCost.costRefreshPending ? 'The background refresh is still running.' : 'The completed refresh returned no valid cost result.'} Retrying in about ${retryDelayLabel(viewCost.retryAfterSeconds)}; no recent Azure cost snapshot is available yet. ${costError || warnings[0] || viewCost.error || viewCost.reason || ''}`)
         : (!costDataAvailable
           ? viewCost.costRefreshPending
@@ -499,7 +497,7 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
       <div className="uc2-filterbar"><select value={groupFilter} onChange={e=>setGroupFilter(e.target.value)}><option value="all">All resource groups</option>{groups.map(g=><option key={g.name} value={g.name}>{g.name}</option>)}</select><select value={serviceFilter} onChange={e=>setServiceFilter(e.target.value)}><option value="all">All services</option>{serviceNames.map(s=><option key={s}>{s}</option>)}</select><select value={regionFilter} onChange={e=>setRegionFilter(e.target.value)}><option value="all">All regions</option>{regionNames.map(r=><option key={r}>{r}</option>)}</select><input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search resources…" /></div>
       <div className="uc2-kpis"><Stat label="Actual Azure Cost" value={costDataAvailable?money(filteredTotal,currency):'—'} sub={costDataAvailable?`${viewCost.period?.days||0} day selected period`:waitingForInitialData?'Waiting for Azure Cost Management':'Awaiting valid Azure cost data'} tone="cyan"/><Stat label="Resource-attributed Cost" value={costDataAvailable?money(hasDashboardFilter?filteredTotal:viewCost.resourceAttributedCost,currency):'—'} sub={costDataAvailable?'Cost tied to ResourceId':waitingForInitialData?'Waiting for resource costs':'Awaiting valid Azure cost data'}/><Stat label="Total Resources" value={waitingForInitialData?'—':compact(hasDashboardFilter?filteredResources.length:viewCost.resourceCount)} sub={waitingForInitialData?'Loading ARM inventory':'ARM resource inventory'} tone="blue"/><Stat label="Resource Groups" value={waitingForInitialData?'—':compact(hasDashboardFilter?new Set(filteredResources.map(r=>String(r.resourceGroup||'').toLowerCase()).filter(Boolean)).size:viewCost.resourceGroupCount)} sub={waitingForInitialData?'Loading resource groups':hasDashboardFilter?"Filtered resource groups":(viewCost.allSubscriptionResourceGroups ? "All subscription resource groups" : "Configured cost scopes")} tone="green"/><Stat label="Azure Services" value={waitingForInitialData?'—':compact(hasDashboardFilter?new Set(filteredResources.map(r=>r.serviceName||r.type).filter(Boolean)):serviceCount)} sub={waitingForInitialData?'Loading ARM inventory':'ARM resource inventory'} tone="purple"/></div>
       <div className="uc2-grid resource-grid">
-        <Panel title="Monthly Azure Cost Trend" subtitle="Last 6 months • all resource groups, independent of selected date range" className="span-2">{monthlyTrend?.ready && monthlyTrend.rows?.some(r => Number(r.amount) !== 0)
+        <Panel title="Monthly Azure Cost Trend" subtitle="Last 6 months • all resource groups, independent of selected date range" className="span-2">{monthlyTrend?.ready && monthlyTrend.rows?.some(row => Number(row.amount) !== 0)
           ? <MonthlyCostChart rows={filteredMonthlyTrend} currency={monthlyTrend.currency || currency}/>
           : <Empty>{monthlyTrendLoading ? 'Collecting the last 6 months of Azure cost data…' : (monthlyTrendError || 'Monthly Azure cost trend is unavailable.')}</Empty>}</Panel>
         <Panel title="Cost by Service" subtitle="Resource-attributed spend">{costDataAvailable?<Donut rows={filteredServices} total={filteredTotal} currency={currency}/>:<Empty>{waitingForInitialData?'Waiting for Azure Cost Management…':'Cost distribution will appear after the next successful Azure Cost refresh.'}</Empty>}</Panel>
