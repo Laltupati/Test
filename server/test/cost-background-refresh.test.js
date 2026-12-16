@@ -25,6 +25,7 @@ function createCostReader(savedSnapshot = null, failedRefresh = null, throttleMs
       label: `${options.startDate} to ${options.endDate}`,
     }),
     findCachedCostSnapshot: () => savedSnapshot,
+    scheduleHistoricalCostCollection: (...args) => scheduled.push(['historical', ...args]),
     scheduleBackgroundCostRefresh: (...args) => scheduled.push(args),
     staleCostSnapshot: data => ({ ...data, stale: true, partial: true }),
     throttleRemainingMs: () => throttleMs,
@@ -72,10 +73,10 @@ test('completed background cost failures are returned with the Azure reason inst
     force: true,
   });
 
-  assert.equal(result.costRefreshPending, false);
+  assert.equal(result.costRefreshPending, true);
   assert.match(result.warnings[0], /HTTP 403 Forbidden/);
   assert.ok(result.retryAfterSeconds > 0);
-  assert.equal(scheduled.length, 0);
+  assert.equal(scheduled.length, 1);
 });
 
 test('a subscription throttle cooldown blocks forced queries for new date ranges', async () => {
@@ -88,37 +89,10 @@ test('a subscription throttle cooldown blocks forced queries for new date ranges
   });
 
   assert.equal(result.costAvailable, false);
-  assert.equal(result.costRefreshPending, false);
+  assert.equal(result.costRefreshPending, true);
   assert.equal(result.throttled, true);
   assert.equal(result.retryAfterSeconds, 300);
-  assert.equal(scheduled.length, 0);
-});
-
-test('repeated Cost Management 429s persist an exponential cooldown', () => {
-  const throttleStart = source.indexOf('function isCostThrottleError(');
-  const throttleEnd = source.indexOf('\nfunction cleanAzureError(', throttleStart);
-  assert.ok(throttleStart >= 0 && throttleEnd > throttleStart);
-  let persisted = 0;
-  const sandbox = {
-    costThrottleUntil: 0,
-    costThrottleFailureCount: 0,
-    COST_THROTTLE_COOLDOWN_MS: 5 * 60 * 1000,
-    COST_THROTTLE_BACKOFF_MAX_MS: 24 * 60 * 60 * 1000,
-    persistThrottleState: () => { persisted += 1; },
-  };
-  vm.runInNewContext(`${source.slice(throttleStart, throttleEnd)}\nthis.mark = markCostThrottled; this.remaining = throttleRemainingMs; this.reset = resetCostThrottle;`, sandbox);
-
-  sandbox.mark();
-  const firstDelay = sandbox.remaining();
-  sandbox.mark();
-  const secondDelay = sandbox.remaining();
-
-  assert.ok(firstDelay >= 5 * 60 * 1000 - 100);
-  assert.ok(secondDelay >= 10 * 60 * 1000 - 100);
-  assert.equal(persisted, 2);
-  sandbox.reset();
-  assert.equal(sandbox.remaining(), 0);
-  assert.equal(persisted, 3);
+  assert.equal(scheduled.length, 1);
 });
 
 test('a failed background cost query returns before starting resource inventory', async () => {

@@ -23,6 +23,7 @@
  */
 
 const { getAccessToken } = require('./azureCredential');
+const historicalWorker = require('./costCollectionWorker');
 
 const SUBSCRIPTION_ID = process.env.AZURE_SUBSCRIPTION_ID;
 const LEGACY_RESOURCE_GROUP = process.env.AZURE_COST_RESOURCE_GROUP;
@@ -30,7 +31,7 @@ const BUDGET_NAME = process.env.AZURE_BUDGET_NAME;
 const BUDGET_OVERRIDE = Number(process.env.AZURE_COST_MONTHLY_BUDGET || 0) || null;
 const CACHE_TTL_MS = Number(process.env.AZURE_COST_CACHE_TTL_MS || 5 * 60 * 1000);
 const MAX_STALE_COST_AGE_MS = Math.max(20 * 60 * 1000, Number(process.env.AZURE_COST_SNAPSHOT_RETENTION_MS || 7 * 24 * 60 * 60 * 1000));
-const COST_BACKGROUND_REFRESH_AFTER_MS = Math.max(60 * 1000, Number(process.env.AZURE_COST_BACKGROUND_REFRESH_AFTER_MS || 15 * 60 * 1000));
+const COST_BACKGROUND_REFRESH_AFTER_MS = Math.max(60000, Number(process.env.AZURE_COST_BACKGROUND_REFRESH_AFTER_MS || 15 * 60000));
 const COST_MONTHLY_TREND_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const COST_MONTHLY_TREND_RETRY_MS = 60 * 1000;
 const COST_RETRY_ATTEMPTS = Math.max(1, Number(process.env.AZURE_COST_RETRY_ATTEMPTS || 2));
@@ -72,7 +73,10 @@ function hasUsableCostSnapshot(data, now = Date.now()) {
   if (!data || data.configured === false || data.costAvailable === false) return false;
   if (!['cost-details-report', 'subscription-compact-query'].includes(data.costQuerySource)) return false;
   const capturedAt = Date.parse(data.asOf || '');
-  if (!Number.isFinite(capturedAt) || now - capturedAt < 0 || now - capturedAt > MAX_STALE_COST_AGE_MS) return false;
+  if (!Number.isFinite(capturedAt) || now - capturedAt < 0) return false;
+  const historicalComplete = /^\d{4}-\d{2}-\d{2}$/.test(data.period?.endDate || '')
+    && data.period.endDate < new Date(now - 86400000).toISOString().slice(0, 10);
+  if (!historicalComplete && now - capturedAt > MAX_STALE_COST_AGE_MS) return false;
   const hasTotal = data.totalCost != null && Number.isFinite(Number(data.totalCost));
   return hasTotal;
 }
@@ -94,6 +98,24 @@ function findCachedCostSnapshot(useCases, period) {
   });
   matches.sort((a, b) => Date.parse(b[1].asOf) - Date.parse(a[1].asOf));
   return matches.length ? { key: matches[0][0], data: matches[0][1] } : null;
+}
+
+// First-time historical selections enqueue a retryable, durable collection job.
+// A completed exact-period snapshot is persisted by getCostIntelligence.
+function scheduleHistoricalCostCollection(useCases, period) {
+  const groups = INCLUDE_ALL_RESOURCE_GROUPS ? '*' : uniqueResourceGroups(discoverResourceGroups(useCases, parseAppMap())).map(rgKey).sort().join(',');
+  const key = `historical:${SUBSCRIPTION_ID}:${groups}:${period.startDate}|${period.endDate}`;
+  historicalWorker.schedule(key, { startDate: period.startDate, endDate: period.endDate }, async () => {
+    if (throttleRemainingMs() > 0) return { retryAfterMs: throttleRemainingMs() };
+    const existing = findCachedCostSnapshot(useCases, period);
+    if (existing && !existing.data.costRefreshPending) return { complete: true };
+    const result = await getCostIntelligence(useCases, {
+      startDate: period.startDate, endDate: period.endDate,
+      force: true, _backgroundRefresh: true,
+    });
+    if (hasUsableCostSnapshot(result) && !result.costDetailsPending) return { complete: true };
+    return { retryAfterMs: Math.max(throttleRemainingMs(), Number(result?.retryAfterSeconds || 60) * 1000) };
+  });
 }
 
 function scheduleBackgroundCostRefresh(key, useCases, options) {
@@ -417,7 +439,7 @@ function costDetailsReportCacheKey(period, resourceGroups, allSubscriptionResour
 }
 
 function defaultMonthlyCostTrendPeriod(now = new Date()) {
-  const endDate = new Date(now.getTime() - 86400000).toISOString().slice(0, 10);
+  const endDate = now.toISOString().slice(0, 10);
   const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 5, 1));
   return { startDate: start.toISOString().slice(0, 10), endDate };
 }
@@ -515,7 +537,7 @@ async function loadMonthlyCostTrend(resourceGroups, allSubscriptionResourceGroup
       const period = defaultMonthlyCostTrendPeriod();
       const monthlyRows = await querySubscriptionMonthlySnapshot(resourceGroups, period, allSubscriptionResourceGroups);
       const trend = buildMonthlyCostTrend(monthlyRows, monthlyRows[0]?.currency || 'USD');
-      if (!trend.rows.some(row => Number(row.amount) !== 0)) throw new Error('Unverified all-zero monthly ActualCost response');
+      if (!trend.rows.some(row => Number(row.amount) !== 0)) throw new Error('Unverified all-zero monthly trend');
       trend.scopeKey = scopeKey;
       rememberMonthlyCostTrend(trend, resourceGroups, allSubscriptionResourceGroups);
       return { monthlyCostTrend: trend, warnings: [], throttled: false };
@@ -662,8 +684,8 @@ function startOfCurrentMonthUtc() {
 }
 
 function normalizePeriod(options = {}) {
-  const defaultEnd = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
-  const defaultStart = `${defaultEnd.slice(0, 7)}-01`;
+  const defaultEnd = new Date().toISOString().slice(0, 10);
+  const defaultStart = startOfCurrentMonthUtc();
   const startDate = String(options.startDate || options.start || defaultStart).slice(0, 10);
   const endDate = String(options.endDate || options.end || defaultEnd).slice(0, 10);
   const start = new Date(`${startDate}T00:00:00.000Z`);
@@ -1815,6 +1837,7 @@ async function getCostIntelligence(useCases = [], options = {}) {
   const period = normalizePeriod(options);
   if (options.backgroundCostRefreshOnly && !options._backgroundRefresh) {
     const saved = findCachedCostSnapshot(useCases, period);
+    if (!saved) scheduleHistoricalCostCollection(useCases, period);
     const refreshKey = `background-query:${period.startDate}|${period.endDate}`;
     const failedRefresh = backgroundCostResults.get(refreshKey);
     const failedRetryMs = failedRefresh
@@ -1837,7 +1860,8 @@ async function getCostIntelligence(useCases = [], options = {}) {
         configured: true,
         period: { startDate: period.startDate, endDate: period.endDate, days: period.days, label: period.label },
         costAvailable: false,
-        costRefreshPending: false,
+        collectionStatus: 'pending',
+        costRefreshPending: true,
         costDetailsPending: false,
         throttled: true,
         retryAfterSeconds,
@@ -1860,7 +1884,8 @@ async function getCostIntelligence(useCases = [], options = {}) {
       }
       const refreshDue = options.force
         || ageMs >= COST_BACKGROUND_REFRESH_AFTER_MS
-        || (saved.data.costRefreshPending && !refreshInFlight && ageMs >= COST_BACKGROUND_REFRESH_AFTER_MS);
+        || (saved.data.costRefreshPending && !refreshInFlight)
+        || !saved.data.monthlyTrendAttempted;
       if (!refreshDue) {
         return {
           ...saved.data,
@@ -1883,23 +1908,20 @@ async function getCostIntelligence(useCases = [], options = {}) {
     }
 
     if (failedRefresh && failedRetryMs > 0 && !backgroundCostRefreshes.has(refreshKey)) {
-      return { ...failedRefresh.result, retryAfterSeconds: Math.ceil(failedRetryMs / 1000) };
+      return { ...failedRefresh.result, collectionStatus: 'pending', costRefreshPending: true, retryAfterSeconds: Math.ceil(failedRetryMs / 1000) };
     }
 
-    scheduleBackgroundCostRefresh(refreshKey, useCases, {
-      startDate: period.startDate,
-      endDate: period.endDate,
-    });
     return {
       configured: true,
       costAvailable: false,
+      collectionStatus: 'pending',
       costRefreshPending: true,
       retryAfterSeconds: 5,
       period: { startDate: period.startDate, endDate: period.endDate, days: period.days, label: period.label },
       totalCost: null,
       currency: 'USD',
       sourceStatus: { cost: 'pending', daily: 'pending', distributions: 'pending' },
-      warnings: ['No recent cost snapshot is available. Azure is refreshing cost data in the background.'],
+      warnings: ['Historical cost collection is queued and will retry automatically. No validated amount is available for this period yet.'],
     };
   }
 

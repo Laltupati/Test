@@ -5,49 +5,38 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'costMetrics.js'), 'utf8');
-const start = source.indexOf('function cachePrimaryCostSnapshot(');
-const end = source.indexOf('\nasync function getCostIntelligence(', start);
-assert.ok(start >= 0 && end > start);
 
-test('primary Azure cost data is cached before resource inventory finishes', () => {
-  const cached = new Map();
-  const successful = new Map();
-  const persisted = [];
-  const sandbox = {
-    cache: { set: (key, entry) => cached.set(key, entry) },
-    lastSuccessful: { set: (key, data) => successful.set(key, data) },
-    persistSuccessfulCostCache: (...args) => persisted.push(args),
-    round2: value => Math.round(Number(value) * 100) / 100,
-    roundPct: value => Math.round(Number(value) * 10) / 10,
-    normalizeCostDate: value => String(value).slice(0, 10),
-    mergeDailyTrend: rows => rows.flat(),
+test('validated snapshots remain reusable for seven days', () => {
+  const start = source.indexOf('const MAX_STALE_COST_AGE_MS');
+  const end = source.indexOf('\nfunction loadPersistentCostCache(', start);
+  assert.ok(start >= 0 && end > start);
+
+  const sandbox = { process: { env: {} }, throttleRemainingMs: () => 0 };
+  vm.runInNewContext(
+    `${source.slice(start, end)}\nthis.isUsable = hasUsableCostSnapshot;\nthis.markStale = staleCostSnapshot;`,
+    sandbox,
+  );
+
+  const now = Date.now();
+  const snapshot = {
+    configured: true,
+    costAvailable: true,
+    costQuerySource: 'cost-details-report',
+    asOf: new Date(now - 20 * 60 * 1000).toISOString(),
+    totalCost: 0,
+    dailyCost: [{ amount: 0 }],
+    byService: [{ amount: 0 }],
+    byRegion: [{ amount: 0 }],
   };
-  vm.runInNewContext(`${source.slice(start, end)}\nthis.cachePrimaryCostSnapshot = cachePrimaryCostSnapshot;`, sandbox);
 
-  const period = {
-    startDate: '2026-11-01',
-    endDate: '2026-11-02',
-    days: 2,
-    label: '2026-11-01 to 2026-11-02',
-  };
-  sandbox.cachePrimaryCostSnapshot('cost-key', period, ['app-rg'], true, {
-    source: 'subscription-compact-query',
-    totalCost: 17.5,
-    currency: 'USD',
-    groupTotals: [{ name: 'app-rg', amount: 17.5 }],
-    dailyRows: [
-      { date: '2026-11-01', amount: 8, currency: 'USD' },
-      { date: '2026-11-02', amount: 9.5, currency: 'USD' },
-    ],
-  });
-
-  const snapshot = cached.get('cost-key').data;
-  assert.equal(snapshot.totalCost, 17.5);
-  assert.equal(snapshot.costAvailable, true);
-  assert.equal(snapshot.costRefreshPending, true);
-  assert.equal(snapshot.dailyCost.length, 2);
-  assert.equal(snapshot.partial, true);
-  assert.equal(snapshot.costQuerySource, 'subscription-compact-query');
-  assert.equal(successful.get('cost-key'), snapshot);
-  assert.equal(persisted.length, 1);
+  assert.equal(sandbox.isUsable(snapshot, now), true);
+  assert.equal(sandbox.isUsable({ ...snapshot, costQuerySource: 'subscription-compact-query' }, now), true);
+  assert.equal(sandbox.isUsable({ ...snapshot, dailyCost: [], byService: [], byRegion: [] }, now), true);
+  assert.equal(sandbox.isUsable({ ...snapshot, asOf: new Date(now - 7 * 24 * 60 * 60 * 1000 - 1000).toISOString() }, now), false);
+  assert.equal(sandbox.isUsable({ ...snapshot, asOf: undefined }, now), false);
+  const delayed = sandbox.markStale(snapshot);
+  assert.equal(delayed.stale, true);
+  assert.equal(delayed.retryAfterSeconds, 2);
+  assert.equal(delayed.sourceStatus.cost, 'cached');
+  assert.equal(sandbox.markStale({ ...snapshot, costDetailsPending: true, retryAfterSeconds: 15 }).retryAfterSeconds, 15);
 });

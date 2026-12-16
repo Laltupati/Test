@@ -21,7 +21,7 @@ test('monthly trend period is fixed to the latest six calendar months', () => {
   const { defaultMonthlyCostTrendPeriod } = getTrendHelpers();
   assert.deepEqual(
     JSON.parse(JSON.stringify(defaultMonthlyCostTrendPeriod(new Date('2026-12-14T12:00:00Z')))),
-    { startDate: '2026-07-01', endDate: '2026-12-13' },
+    { startDate: '2026-07-01', endDate: '2026-12-14' },
   );
 });
 
@@ -30,7 +30,7 @@ test('monthly trend emits six months and fills months without costs with zero', 
   const trend = buildMonthlyCostTrend([
     { date: '2026-07-03', amount: 4.25 },
     { date: '2026-07-20', amount: 5.75 },
-    { date: '2026-12-13', amount: 10 },
+    { date: '2026-12-14', amount: 10 },
     { date: '2026-06-30', amount: 100 },
   ], 'USD', '2026-12-14T12:00:00.000Z', new Date('2026-12-14T12:00:00Z'));
 
