@@ -2339,3 +2339,25 @@
 .ad-health-page .ad-azure-section-detail { padding:11px; }
 .ad-health-page .ad-severity-metrics-grid { gap:7px; }
 @media(max-width:1200px) { .ad-health-page .ad-health-workspace { grid-template-columns:minmax(0,1fr); } }
+
+/* Usage & Cost light theme alignment. Scoped to .uc2-page only. */
+.uc2-page {background:#fff;color:#092b60;}
+.uc2-page .uc2-toolbar h1,.uc2-page .uc2-panel h2,.uc2-page .uc2-stat strong,.uc2-page .uc2-donut-legend b,.uc2-page .uc2-table td b {color:#092b60;}
+.uc2-page .uc2-toolbar p,.uc2-page .uc2-eyebrow,.uc2-page .uc2-controls label,.uc2-page .uc2-panel-head p,.uc2-page .uc2-stat span,.uc2-page .uc2-stat small,.uc2-page .uc2-footer,.uc2-page .uc2-meta-row,.uc2-page .uc2-axis-label,.uc2-page .uc2-legend,.uc2-page .uc2-donut-legend span,.uc2-page .uc2-bar-label {color:#54749e;}
+.uc2-page .uc2-panel,.uc2-page .uc2-stat,.uc2-page .uc2-meta-row,.uc2-page .uc2-warning,.uc2-page .uc2-live,.uc2-page .uc2-tabs,.uc2-page .uc2-loading {background:#f4f7fc;border-color:#d0deef;color:#143767;}
+.uc2-page .uc2-panel-head {background:#edf3fb;border-color:#d0deef;}
+.uc2-page .uc2-controls input,.uc2-page .uc2-controls select,.uc2-page .uc2-export,.uc2-page .uc2-filterbar select,.uc2-page .uc2-filterbar input {background:#fff;border-color:#b9cde6;color:#153d72;}
+.uc2-page input::placeholder {color:#8298b4;}
+.uc2-page .uc2-secondary,.uc2-page .uc2-link {background:#eaf2ff;border-color:#b6d1f4;color:#0756a9;}
+.uc2-page .uc2-tabs button {background:#edf3fb;border-color:#c6d9f0;color:#164575;}
+.uc2-page .uc2-tabs button.active,.uc2-page .uc2-primary {background:#0878e7;color:#fff;}
+.uc2-page .uc2-table-wrap,.uc2-page .uc2-table td,.uc2-page .uc2-footer {border-color:#d6e3f1;}
+.uc2-page .uc2-table thead {background:#e5eef9;}
+.uc2-page .uc2-table th {color:#5577a5;border-color:#cadcf0;}
+.uc2-page .uc2-table td {color:#1e406c;}
+.uc2-page .uc2-table tr:hover td {background:#eaf3ff;}
+.uc2-page .uc2-grid-line {stroke:#d9e5f3;}
+.uc2-page .uc2-bar-track {background:#e1eaf5;}
+.uc2-page .uc2-empty {color:#5b7598;}
+.uc2-page .uc2-loading span {background:linear-gradient(90deg,#0878e7 0 35%,#d7e5f6 35% 100%);}
+.uc2-page .uc2-monthly-bar {fill:#0c78e8;}
