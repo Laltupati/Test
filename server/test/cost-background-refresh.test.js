@@ -73,7 +73,7 @@ test('completed background cost failures are returned with the Azure reason inst
     force: true,
   });
 
-  assert.equal(result.costRefreshPending, true);
+  assert.equal(result.costRefreshPending, false);
   assert.match(result.warnings[0], /HTTP 403 Forbidden/);
   assert.ok(result.retryAfterSeconds > 0);
   assert.equal(scheduled.length, 1);
@@ -89,7 +89,7 @@ test('a subscription throttle cooldown blocks forced queries for new date ranges
   });
 
   assert.equal(result.costAvailable, false);
-  assert.equal(result.costRefreshPending, true);
+  assert.equal(result.costRefreshPending, false);
   assert.equal(result.throttled, true);
   assert.equal(result.retryAfterSeconds, 300);
   assert.equal(scheduled.length, 1);

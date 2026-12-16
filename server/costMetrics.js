@@ -74,9 +74,9 @@ function hasUsableCostSnapshot(data, now = Date.now()) {
   if (!['cost-details-report', 'subscription-compact-query'].includes(data.costQuerySource)) return false;
   const capturedAt = Date.parse(data.asOf || '');
   if (!Number.isFinite(capturedAt) || now - capturedAt < 0) return false;
-  const historicalComplete = /^\d{4}-\d{2}-\d{2}$/.test(data.period?.endDate || '')
+  const completedHistorical = /^\d{4}-\d{2}-\d{2}$/.test(data.period?.endDate || '')
     && data.period.endDate < new Date(now - 86400000).toISOString().slice(0, 10);
-  if (!historicalComplete && now - capturedAt > MAX_STALE_COST_AGE_MS) return false;
+  if (!completedHistorical && now - capturedAt > MAX_STALE_COST_AGE_MS) return false;
   const hasTotal = data.totalCost != null && Number.isFinite(Number(data.totalCost));
   return hasTotal;
 }
@@ -100,19 +100,14 @@ function findCachedCostSnapshot(useCases, period) {
   return matches.length ? { key: matches[0][0], data: matches[0][1] } : null;
 }
 
-// First-time historical selections enqueue a retryable, durable collection job.
-// A completed exact-period snapshot is persisted by getCostIntelligence.
 function scheduleHistoricalCostCollection(useCases, period) {
-  const groups = INCLUDE_ALL_RESOURCE_GROUPS ? '*' : uniqueResourceGroups(discoverResourceGroups(useCases, parseAppMap())).map(rgKey).sort().join(',');
-  const key = `historical:${SUBSCRIPTION_ID}:${groups}:${period.startDate}|${period.endDate}`;
+  const groupScope = INCLUDE_ALL_RESOURCE_GROUPS ? '*' : uniqueResourceGroups(discoverResourceGroups(useCases, parseAppMap())).map(rgKey).sort().join(',');
+  const key = `historical:${SUBSCRIPTION_ID}:${groupScope}:${period.startDate}|${period.endDate}`;
   historicalWorker.schedule(key, { startDate: period.startDate, endDate: period.endDate }, async () => {
     if (throttleRemainingMs() > 0) return { retryAfterMs: throttleRemainingMs() };
-    const existing = findCachedCostSnapshot(useCases, period);
-    if (existing && !existing.data.costRefreshPending) return { complete: true };
-    const result = await getCostIntelligence(useCases, {
-      startDate: period.startDate, endDate: period.endDate,
-      force: true, _backgroundRefresh: true,
-    });
+    const cached = findCachedCostSnapshot(useCases, period);
+    if (cached && !cached.data.costRefreshPending) return { complete: true };
+    const result = await getCostIntelligence(useCases, { startDate: period.startDate, endDate: period.endDate, force: true, _backgroundRefresh: true });
     if (hasUsableCostSnapshot(result) && !result.costDetailsPending) return { complete: true };
     return { retryAfterMs: Math.max(throttleRemainingMs(), Number(result?.retryAfterSeconds || 60) * 1000) };
   });
@@ -222,7 +217,7 @@ function persistSuccessfulCostCache(key, data) {
     let existing = {};
     try { if (fs.existsSync(COST_CACHE_FILE)) existing = JSON.parse(fs.readFileSync(COST_CACHE_FILE, 'utf8')) || {}; } catch { existing = {}; }
     existing[key] = { at: Date.now(), data };
-    const entries = Object.entries(existing).sort((a,b) => Number(b[1]?.at||0) - Number(a[1]?.at||0)).slice(0, 12);
+    const entries = Object.entries(existing).sort((a,b) => Number(b[1]?.at||0) - Number(a[1]?.at||0)); // Preserve all validated historical periods; no 12-entry eviction.
     fs.writeFileSync(COST_CACHE_FILE, JSON.stringify(Object.fromEntries(entries)));
   } catch (err) {
     console.warn('[cost] Unable to persist cost cache:', err.message);
@@ -488,12 +483,11 @@ function rememberMonthlyCostTrend(trend, resourceGroups, allSubscriptionResource
 function getLatestMonthlyCostTrend(resourceGroups, allSubscriptionResourceGroups = INCLUDE_ALL_RESOURCE_GROUPS) {
   const scopeKey = monthlyCostTrendScopeKey(resourceGroups, allSubscriptionResourceGroups);
   let latest = monthlyCostTrendSnapshots.get(scopeKey) || null;
-  if (latest && !latest.rows?.some(row => Number(row.amount) !== 0)) latest = null;
   const candidates = [...cache.values(), ...lastSuccessful.values()];
   for (const entry of candidates) {
     const data = entry?.data || entry;
     const trend = data?.monthlyCostTrend;
-    if (!trend?.ready || !trend.rows?.some(row => Number(row.amount) !== 0)) continue;
+    if (!trend?.ready) continue;
     const candidateScope = trend.scopeKey
       || monthlyCostTrendScopeKey(data.resourceGroups, data.allSubscriptionResourceGroups);
     if (candidateScope !== scopeKey) continue;
@@ -815,7 +809,7 @@ function retryDelayMs(res, attempt, bodyText = '') {
   const bodyDelay = (bodyHours * 3600 + bodyMinutes * 60 + bodySeconds) * 1000;
   if (bodyDelay > 0) return Math.min(bodyDelay, 24 * 60 * 60 * 1000);
   const retryAfter = Number(res?.headers?.get?.('retry-after'));
-  if (Number.isFinite(retryAfter) && retryAfter > 0) return Math.min(retryAfter * 1000, 30000);
+  if (Number.isFinite(retryAfter) && retryAfter > 0) return Math.min(retryAfter * 1000, 24 * 60 * 60 * 1000);
   const consumptionRetry = Number(res?.headers?.get?.('x-ms-ratelimit-microsoft.consumption-retry-after'));
   if (Number.isFinite(consumptionRetry) && consumptionRetry > 0) return Math.min(consumptionRetry * 1000, 60 * 60 * 1000);
   const retryAfterMs = Number(res?.headers?.get?.('x-ms-retry-after-ms'));
@@ -1860,8 +1854,7 @@ async function getCostIntelligence(useCases = [], options = {}) {
         configured: true,
         period: { startDate: period.startDate, endDate: period.endDate, days: period.days, label: period.label },
         costAvailable: false,
-        collectionStatus: 'pending',
-        costRefreshPending: true,
+        costRefreshPending: false,
         costDetailsPending: false,
         throttled: true,
         retryAfterSeconds,
@@ -1884,8 +1877,7 @@ async function getCostIntelligence(useCases = [], options = {}) {
       }
       const refreshDue = options.force
         || ageMs >= COST_BACKGROUND_REFRESH_AFTER_MS
-        || (saved.data.costRefreshPending && !refreshInFlight)
-        || !saved.data.monthlyTrendAttempted;
+        || (saved.data.costRefreshPending && !refreshInFlight && ageMs >= COST_BACKGROUND_REFRESH_AFTER_MS);
       if (!refreshDue) {
         return {
           ...saved.data,
@@ -1908,7 +1900,7 @@ async function getCostIntelligence(useCases = [], options = {}) {
     }
 
     if (failedRefresh && failedRetryMs > 0 && !backgroundCostRefreshes.has(refreshKey)) {
-      return { ...failedRefresh.result, collectionStatus: 'pending', costRefreshPending: true, retryAfterSeconds: Math.ceil(failedRetryMs / 1000) };
+      return { ...failedRefresh.result, retryAfterSeconds: Math.ceil(failedRetryMs / 1000) };
     }
 
     return {
@@ -1921,7 +1913,7 @@ async function getCostIntelligence(useCases = [], options = {}) {
       totalCost: null,
       currency: 'USD',
       sourceStatus: { cost: 'pending', daily: 'pending', distributions: 'pending' },
-      warnings: ['Historical cost collection is queued and will retry automatically. No validated amount is available for this period yet.'],
+      warnings: ['Historical cost collection is queued and will retry automatically. No validated cost is available for this period yet.'],
     };
   }
 

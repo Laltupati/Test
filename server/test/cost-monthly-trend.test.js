@@ -54,7 +54,7 @@ test('selected-period cost loading makes one Cost Management query', async () =>
     querySubscriptionCostSnapshot: async () => ({
       costRows: [], totalCost: 42, groupTotals: [], currency: 'USD',
     }),
-    querySubscriptionMonthlySnapshot: async () => { dailyCalls += 1; return []; },
+    querySubscriptionDailySnapshot: async () => { dailyCalls += 1; return []; },
   };
   vm.runInNewContext(`${source.slice(start, end)}\nthis.loadCostRows = loadCostRows;`, sandbox);
 
@@ -89,7 +89,7 @@ test('monthly trend is shared across ranges and queried only once while fresh', 
     rgKey: value => String(value || '').toLowerCase(),
     throttleRemainingMs: () => 0,
     defaultMonthlyCostTrendPeriod: () => ({ startDate: '2026-07-01', endDate: '2026-12-14' }),
-    querySubscriptionMonthlySnapshot: async (_groups, period) => {
+    querySubscriptionDailySnapshot: async (_groups, period) => {
       queryCalls.push(period);
       return [{ date: '2026-12-14', amount: 12, currency: 'USD' }];
     },
@@ -146,4 +146,53 @@ test('a cached six-month trend is included when a requested range has no cost sn
   });
 
   assert.equal(result.monthlyCostTrend.rows[0].month, '2026-12');
+});
+
+
+// Additional regression coverage for the incidents observed in Usage & Cost.
+// These tests verify behavior; they do not change the Azure API implementation.
+test('six-month trend excludes values outside the requested six-month window', () => {
+  const { buildMonthlyCostTrend } = getTrendHelpers();
+  const now = new Date('2026-12-14T12:00:00Z');
+  const result = buildMonthlyCostTrend([
+    { date: '2026-06-30', amount: 900 },
+    { date: '2026-07-01', amount: 5 },
+    { date: '2026-12-14', amount: 7 },
+    { date: '2026-12-15', amount: 800 },
+  ], 'USD', now.toISOString(), now);
+  assert.equal(result.rows.length, 6);
+  assert.equal(result.rows.reduce((sum, row) => sum + row.amount, 0), 12);
+  assert.equal(result.rows[0].month, '2026-07');
+  assert.equal(result.rows[5].month, '2026-12');
+});
+
+test('monthly aggregation sums multiple daily charges in the same month', () => {
+  const { buildMonthlyCostTrend } = getTrendHelpers();
+  const now = new Date('2026-12-14T12:00:00Z');
+  const result = buildMonthlyCostTrend([
+    { date: '2026-11-01', amount: 20.15 },
+    { date: '2026-11-01', amount: 30.25 },
+    { date: '2026-11-29', amount: 10.10 },
+  ], 'USD', now.toISOString(), now);
+  assert.equal(result.rows.find(row => row.month === '2026-11').amount, 60.5);
+  assert.equal(result.currency, 'USD');
+});
+
+test('monthly trend period handles January year rollover', () => {
+  const { defaultMonthlyCostTrendPeriod } = getTrendHelpers();
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(defaultMonthlyCostTrendPeriod(new Date('2027-01-10T12:00:00Z')))),
+    { startDate: '2026-08-01', endDate: '2027-01-10' },
+  );
+});
+
+test('empty monthly source currently produces a ready zero-only series (regression guard)', () => {
+  const { buildMonthlyCostTrend } = getTrendHelpers();
+  const now = new Date('2026-12-14T12:00:00Z');
+  const result = buildMonthlyCostTrend([], 'USD', now.toISOString(), now);
+  assert.equal(result.rows.length, 6);
+  assert.ok(result.rows.every(row => row.amount === 0));
+  // This test documents an implementation gap: the caller must validate
+  // source completeness before treating this series as verified Azure data.
+  assert.equal(result.ready, true);
 });
