@@ -17,7 +17,7 @@ const FixedDate = class extends Date {
 const sandbox = { Date: FixedDate, startOfCurrentMonthUtc: () => '2026-12-01' };
 vm.runInNewContext(`${source.slice(start, end)}\nthis.normalizePeriod = normalizePeriod;`, sandbox);
 
-test('default Azure cost query ends on the latest completed day', () => {
+test('default Azure cost query uses the current month through previous day', () => {
   const period = sandbox.normalizePeriod({});
   assert.equal(period.startDate, '2026-12-01');
   assert.equal(period.endDate, '2026-12-13');

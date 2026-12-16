@@ -29,9 +29,7 @@ const LEGACY_RESOURCE_GROUP = process.env.AZURE_COST_RESOURCE_GROUP;
 const BUDGET_NAME = process.env.AZURE_BUDGET_NAME;
 const BUDGET_OVERRIDE = Number(process.env.AZURE_COST_MONTHLY_BUDGET || 0) || null;
 const CACHE_TTL_MS = Number(process.env.AZURE_COST_CACHE_TTL_MS || 5 * 60 * 1000);
-// Retention is independent of the 20-minute freshness target.
 const MAX_STALE_COST_AGE_MS = Math.max(20 * 60 * 1000, Number(process.env.AZURE_COST_SNAPSHOT_RETENTION_MS || 7 * 24 * 60 * 60 * 1000));
-const COST_FRESHNESS_TARGET_MS = 20 * 60 * 1000;
 const COST_BACKGROUND_REFRESH_AFTER_MS = Math.max(60 * 1000, Number(process.env.AZURE_COST_BACKGROUND_REFRESH_AFTER_MS || 15 * 60 * 1000));
 const COST_MONTHLY_TREND_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const COST_MONTHLY_TREND_RETRY_MS = 60 * 1000;
@@ -419,7 +417,7 @@ function costDetailsReportCacheKey(period, resourceGroups, allSubscriptionResour
 }
 
 function defaultMonthlyCostTrendPeriod(now = new Date()) {
-  const endDate = now.toISOString().slice(0, 10);
+  const endDate = new Date(now.getTime() - 86400000).toISOString().slice(0, 10);
   const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 5, 1));
   return { startDate: start.toISOString().slice(0, 10), endDate };
 }
@@ -517,7 +515,7 @@ async function loadMonthlyCostTrend(resourceGroups, allSubscriptionResourceGroup
       const period = defaultMonthlyCostTrendPeriod();
       const monthlyRows = await querySubscriptionMonthlySnapshot(resourceGroups, period, allSubscriptionResourceGroups);
       const trend = buildMonthlyCostTrend(monthlyRows, monthlyRows[0]?.currency || 'USD');
-      if (!trend.rows.some(row => Number(row.amount) !== 0)) throw new Error('Monthly query returned an unverified all-zero trend');
+      if (!trend.rows.some(row => Number(row.amount) !== 0)) throw new Error('Unverified all-zero monthly ActualCost response');
       trend.scopeKey = scopeKey;
       rememberMonthlyCostTrend(trend, resourceGroups, allSubscriptionResourceGroups);
       return { monthlyCostTrend: trend, warnings: [], throttled: false };
@@ -664,8 +662,8 @@ function startOfCurrentMonthUtc() {
 }
 
 function normalizePeriod(options = {}) {
-  const defaultEnd = new Date().toISOString().slice(0, 10);
-  const defaultStart = startOfCurrentMonthUtc();
+  const defaultEnd = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+  const defaultStart = `${defaultEnd.slice(0, 7)}-01`;
   const startDate = String(options.startDate || options.start || defaultStart).slice(0, 10);
   const endDate = String(options.endDate || options.end || defaultEnd).slice(0, 10);
   const start = new Date(`${startDate}T00:00:00.000Z`);
@@ -1149,9 +1147,9 @@ async function querySubscriptionMonthlySnapshot(resourceGroups, period, allSubsc
   const json = await costQuery(subscriptionScope(), body);
   const { columns, idx, rows, costIdx, currencyIdx } = parseCostRows(json);
   const dateColumn = ['UsageDate', 'Date', 'BillingPeriodStartDate'].find(name => columns.includes(name));
-  if (!dateColumn) throw new Error('Azure monthly ActualCost response has no date column');
+  if (!dateColumn) throw new Error('Monthly ActualCost response has no date column');
   return rows.map(row => ({ date: normalizeCostDate(row[idx(dateColumn)]),
-    amount: requiredCostNumber(row[costIdx], 'Azure monthly ActualCost'),
+    amount: requiredCostNumber(row[costIdx], 'Monthly ActualCost'),
     currency: currencyIdx >= 0 ? (row[currencyIdx] || 'USD') : 'USD',
   })).filter(row => row.date && row.date >= period.startDate && row.date <= period.endDate);
 }

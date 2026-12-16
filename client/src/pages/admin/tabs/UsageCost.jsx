@@ -18,7 +18,7 @@ const retryDelayLabel = (value) => {
 };
 const isoToday = () => new Date().toISOString().slice(0, 10);
 const defaultCostPeriod = () => {
-  const endDate = isoToday();
+  const endDate = addUtcDays(isoToday(), -1);
   return { startDate: `${endDate.slice(0, 7)}-01`, endDate };
 };
 const addUtcDays = (date, days) => {
@@ -161,8 +161,8 @@ function toCsv(headers, rows) { return [headers, ...rows].map(r=>r.map(csvEscape
 
 export default function UsageCost({ cost, costLoading = false, costError = null, reloadCost }) {
   const [dashboard, setDashboard] = useState('resource');
-  const [startDate, setStartDate] = useState(() => cost?.period?.startDate || defaultCostPeriod().startDate);
-  const [endDate, setEndDate] = useState(() => cost?.period?.endDate || defaultCostPeriod().endDate);
+  const [startDate, setStartDate] = useState(() => defaultCostPeriod().startDate);
+  const [endDate, setEndDate] = useState(() => defaultCostPeriod().endDate);
   const [monthlyTrend, setMonthlyTrend] = useState(null);
   const [monthlyTrendLoading, setMonthlyTrendLoading] = useState(true);
   const [monthlyTrendError, setMonthlyTrendError] = useState(null);
@@ -174,10 +174,13 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
   const [llmModelFilter, setLlmModelFilter] = useState('all');
   const [llmGroupFilter, setLlmGroupFilter] = useState('all');
 
+  // Default to yesterday EOD on first opening; preserve manual date selections.
   useEffect(() => {
-    if (cost?.period?.startDate) setStartDate(cost.period.startDate);
-    if (cost?.period?.endDate) setEndDate(cost.period.endDate);
-  }, [cost?.period?.startDate, cost?.period?.endDate]);
+    const period = defaultCostPeriod();
+    reloadCost?.({ ...period, force: false, includeLlmBilling: false });
+    // Initial mount only. Background polling must not overwrite date inputs.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     if (cost?.monthlyCostTrend?.ready && cost.monthlyCostTrend.rows?.some(row => Number(row.amount) !== 0)) {
@@ -221,8 +224,8 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
   };
   const earliestStartDate = endDate ? addUtcDays(endDate, -365) : undefined;
   const latestEndDate = startDate
-    ? [isoToday(), addUtcDays(startDate, 365)].sort()[0]
-    : isoToday();
+    ? [addUtcDays(isoToday(), -1), addUtcDays(startDate, 365)].sort()[0]
+    : addUtcDays(isoToday(), -1);
   const validDateRange = isWithinCostRangeLimit(startDate, endDate);
 
   const real = !!cost?.configured && (Array.isArray(cost?.resources) || Array.isArray(cost?.dailyCost) || cost?.costRefreshPending || cost?.costAvailable === false);
@@ -473,9 +476,9 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
         : viewCost.costDetailsPending
         ? `Azure Cost Details report is still processing; it will be checked again in about ${retryDelayLabel(viewCost.retryAfterSeconds)}. ${costDataAvailable ? `Showing the report collected at ${capturedAt || 'an unknown time'} (${snapshotAge}).` : 'No validated Azure cost report is available yet.'}`
         : viewCost.stale
-        ? `Showing the ${viewCost.costQuerySource === 'cost-details-report' ? 'Azure Cost Details report' : 'Azure Cost Management result'} collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}). A background refresh is running; snapshots older than 20 minutes are marked stale and refresh is requested.`
+        ? `Showing the ${viewCost.costQuerySource === 'cost-details-report' ? 'Azure Cost Details report' : 'Azure Cost Management result'} collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}). A background refresh is running; snapshots older than 20 minutes are not used.`
         : costError && costDataAvailable
-        ? `The latest refresh failed; showing the Azure cost result collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}). Snapshots older than 20 minutes are marked stale while refresh is requested.`
+        ? `The latest refresh failed; showing the Azure cost result collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}). Snapshots older than 20 minutes are not used.`
         : viewCost.partial && costDataAvailable && viewCost.sourceStatus?.cost === 'live'
         ? `Azure ActualCost collected at ${capturedAt || 'an unknown time'} (${snapshotAge || 'age unavailable'}).${delayedSources.length ? ` Supporting sources are still refreshing: ${delayedSources.join(', ')}.` : ''}`
         : throttled
