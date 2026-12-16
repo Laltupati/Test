@@ -2376,3 +2376,88 @@
 .ad-health-page .ad-health-list-panel {min-width:0;overflow:hidden;}
 .ad-health-page .ad-health-list-header {overflow-x:auto;scrollbar-width:none;}
 @media(max-width:1180px){.ad-health-page .ad-health-workspace {grid-template-columns:minmax(0,1fr) !important;}}
+
+
+/* =====================================================================
+   2026-12-16 targeted corrections. Based on the latest supplied CSS.
+   Usage & Cost uses a light surface independently of the dark Admin shell.
+   Health & Monitoring Stopped / Down matches Critical dark red.
+   No global selectors, JavaScript, or changes to unrelated tabs.
+   ===================================================================== */
+.ad-shell.ad-dark-admin .uc2-page,
+.uc2-page {
+  --uc2-ink:#12345c;
+  --uc2-muted:#58749a;
+  --uc2-border:#cbdced;
+  background:#ffffff !important;
+  color:var(--uc2-ink) !important;
+  color-scheme:light;
+}
+.ad-shell.ad-dark-admin .uc2-page .uc2-toolbar h1,
+.uc2-page .uc2-toolbar h1,
+.uc2-page .uc2-panel-head h2,
+.uc2-page .uc2-stat strong,
+.uc2-page .uc2-bar-label b,
+.uc2-page .uc2-donut-legend b,
+.uc2-page .uc2-table td b,
+.uc2-page .uc2-meta-row b {color:#12345c !important;}
+.uc2-page .uc2-toolbar p,.uc2-page .uc2-eyebrow,.uc2-page .uc2-controls label,
+.uc2-page .uc2-stat span,.uc2-page .uc2-stat small,.uc2-page .uc2-panel-head p,
+.uc2-page .uc2-meta-row,.uc2-page .uc2-legend,.uc2-page .uc2-footer,
+.uc2-page .uc2-bar-label span,.uc2-page .uc2-donut-legend span,
+.uc2-page .uc2-empty {color:var(--uc2-muted) !important;}
+.uc2-page .uc2-stat,.uc2-page .uc2-panel,.uc2-page .uc2-loading,
+.uc2-page .uc2-meta-row,.uc2-page .uc2-warning,.uc2-page .uc2-tabs {
+  background:#f2f6fc !important;border-color:var(--uc2-border) !important;color:var(--uc2-ink) !important;
+}
+.uc2-page .uc2-panel-head {background:#eaf2fc !important;border-color:var(--uc2-border) !important;}
+.ad-shell.ad-dark-admin .uc2-page .uc2-controls input,
+.ad-shell.ad-dark-admin .uc2-page .uc2-controls select,
+.ad-shell.ad-dark-admin .uc2-page .uc2-export,
+.ad-shell.ad-dark-admin .uc2-page .uc2-filterbar input,
+.ad-shell.ad-dark-admin .uc2-page .uc2-filterbar select,
+.uc2-page .uc2-controls input,.uc2-page .uc2-controls select,.uc2-page .uc2-export,
+.uc2-page .uc2-filterbar input,.uc2-page .uc2-filterbar select {
+  background:#ffffff !important;border-color:#b9cfe7 !important;color:#143c70 !important;color-scheme:light;
+}
+.uc2-page input::placeholder {color:#8096b2 !important;}
+.uc2-page .uc2-secondary,.uc2-page .uc2-link {background:#e8f2ff !important;color:#0756a9 !important;border-color:#bcd5f1 !important;}
+.uc2-page .uc2-primary,.uc2-page .uc2-tabs button.active {background:#0878e7 !important;color:#fff !important;border-color:#0878e7 !important;}
+.uc2-page .uc2-tabs button:not(.active) {background:#eaf2fc !important;color:#164575 !important;border-color:#c4d8ed !important;}
+.uc2-page .uc2-table-wrap,.uc2-page .uc2-table th,.uc2-page .uc2-table td,.uc2-page .uc2-footer {border-color:#d0e0f0 !important;}
+.uc2-page .uc2-table thead {background:#e5effa !important;}
+.uc2-page .uc2-table th {color:#53749e !important;}
+.uc2-page .uc2-table td {color:#23456f !important;}
+.uc2-page .uc2-table tr:hover td {background:#e9f3ff !important;}
+.uc2-page .uc2-grid-line {stroke:#d0e1f2 !important;}
+.uc2-page .uc2-axis-label {fill:#5b7ca3 !important;}
+.uc2-page .uc2-bar-track {background:#dce9f7 !important;}
+.uc2-page .uc2-donut>div {background:#fff !important;box-shadow:0 0 0 1px #cadcf0 !important;}
+.uc2-page .uc2-donut strong {color:#12345c !important;}
+.uc2-page .uc2-donut span,.uc2-page .uc2-donut-currency {color:#58749a !important;}
+.uc2-page .uc2-warning.uc2-warning-compact {background:#e9f4ff !important;color:#19476f !important;border-color:#3b93df !important;}
+.uc2-page .uc2-warning.uc2-warning-compact b {color:#0756a9 !important;}
+.uc2-page .uc2-bars-scrollable::-webkit-scrollbar-track {background:#edf3fb !important;}
+.uc2-page .uc2-bars-scrollable::-webkit-scrollbar-thumb {background:#a0bddc !important;}
+/* SVG monthly bar color, restricted to Usage & Cost charts. */
+.uc2-page .uc2-line-chart svg rect:not([fill="none"]) {fill:#1678d3;}
+
+/* The Health KPI cards use positional markup in the current dashboard.
+   Third card is Stopped / Down; retain a class-based fallback as well. */
+.ad-health-page .ad-health-kpi-row .ad-kpi-card:nth-child(3),
+.ad-health-page .ad-health-kpi-stopped {
+  border-top-color:#991b1b !important;
+}
+.ad-health-page .ad-health-kpi-row .ad-kpi-card:nth-child(3) .ad-kpi-label,
+.ad-health-page .ad-health-kpi-row .ad-kpi-card:nth-child(3) .ad-kpi-value,
+.ad-health-page .ad-health-kpi-stopped .ad-kpi-label,
+.ad-health-page .ad-health-kpi-stopped .ad-kpi-stopped-value {color:#991b1b !important;}
+.ad-health-page .ad-health-list-row.down::before,
+.ad-health-page .ad-health-app-dot.down,
+.ad-health-page .ad-health-list-row.down .ad-health-app-dot {background:#991b1b !important;}
+.ad-health-page .ad-health-unified-badge.down,
+.ad-health-page .ad-health-list-row.down .ad-health-status-cell,
+.ad-health-page .ad-health-list-row.down .ad-health-status-cell * {color:#991b1b !important;}
+.ad-health-page .ad-health-unified-badge.down {background:#fee2e2 !important;}
+.ad-health-page .ad-health-legend .down {color:#991b1b !important;}
+.ad-health-page .ad-health-detail-panel.down {border-top-color:#991b1b !important;}
