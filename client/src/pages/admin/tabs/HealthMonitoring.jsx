@@ -426,7 +426,7 @@ export default function HealthMonitoring({ apps, summary, checkOne, checkingId, 
                     </div>
                   </div>
                   <div className="ad-health-status-cell">
-                    <span className={badge.cls} title={badge.sub}>● {badge.label}</span>
+                    <span className={`ad-health-unified-badge ${tone}`} title={badge.sub || badge.label}><span className="ad-health-badge-dot" aria-hidden="true" />{badge.label}</span>
                   </div>
                   <div className="ad-health-response">
                     <strong>{app.latencyMs != null ? `${app.latencyMs} ms` : '—'}</strong>

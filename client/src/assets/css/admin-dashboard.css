@@ -2340,24 +2340,39 @@
 .ad-health-page .ad-severity-metrics-grid { gap:7px; }
 @media(max-width:1200px) { .ad-health-page .ad-health-workspace { grid-template-columns:minmax(0,1fr); } }
 
-/* Usage & Cost light theme alignment. Scoped to .uc2-page only. */
-.uc2-page {background:#fff;color:#092b60;}
-.uc2-page .uc2-toolbar h1,.uc2-page .uc2-panel h2,.uc2-page .uc2-stat strong,.uc2-page .uc2-donut-legend b,.uc2-page .uc2-table td b {color:#092b60;}
-.uc2-page .uc2-toolbar p,.uc2-page .uc2-eyebrow,.uc2-page .uc2-controls label,.uc2-page .uc2-panel-head p,.uc2-page .uc2-stat span,.uc2-page .uc2-stat small,.uc2-page .uc2-footer,.uc2-page .uc2-meta-row,.uc2-page .uc2-axis-label,.uc2-page .uc2-legend,.uc2-page .uc2-donut-legend span,.uc2-page .uc2-bar-label {color:#54749e;}
-.uc2-page .uc2-panel,.uc2-page .uc2-stat,.uc2-page .uc2-meta-row,.uc2-page .uc2-warning,.uc2-page .uc2-live,.uc2-page .uc2-tabs,.uc2-page .uc2-loading {background:#f4f7fc;border-color:#d0deef;color:#143767;}
-.uc2-page .uc2-panel-head {background:#edf3fb;border-color:#d0deef;}
-.uc2-page .uc2-controls input,.uc2-page .uc2-controls select,.uc2-page .uc2-export,.uc2-page .uc2-filterbar select,.uc2-page .uc2-filterbar input {background:#fff;border-color:#b9cde6;color:#153d72;}
-.uc2-page input::placeholder {color:#8298b4;}
-.uc2-page .uc2-secondary,.uc2-page .uc2-link {background:#eaf2ff;border-color:#b6d1f4;color:#0756a9;}
-.uc2-page .uc2-tabs button {background:#edf3fb;border-color:#c6d9f0;color:#164575;}
-.uc2-page .uc2-tabs button.active,.uc2-page .uc2-primary {background:#0878e7;color:#fff;}
-.uc2-page .uc2-table-wrap,.uc2-page .uc2-table td,.uc2-page .uc2-footer {border-color:#d6e3f1;}
-.uc2-page .uc2-table thead {background:#e5eef9;}
-.uc2-page .uc2-table th {color:#5577a5;border-color:#cadcf0;}
-.uc2-page .uc2-table td {color:#1e406c;}
-.uc2-page .uc2-table tr:hover td {background:#eaf3ff;}
-.uc2-page .uc2-grid-line {stroke:#d9e5f3;}
-.uc2-page .uc2-bar-track {background:#e1eaf5;}
-.uc2-page .uc2-empty {color:#5b7598;}
-.uc2-page .uc2-loading span {background:linear-gradient(90deg,#0878e7 0 35%,#d7e5f6 35% 100%);}
-.uc2-page .uc2-monthly-bar {fill:#0c78e8;}
+
+/* Health & Monitoring: consistent semantic colors and seven-column alignment.
+   All selectors scoped to this tab. No page backgrounds or global theme changes. */
+.ad-health-page .ad-health-kpi-stopped {border-top:3px solid #b91c1c !important;}
+.ad-health-page .ad-health-kpi-stopped .ad-kpi-label,
+.ad-health-page .ad-health-kpi-stopped .ad-kpi-stopped-value {color:#b91c1c !important;}
+.ad-health-page .ad-health-kpi-unavailable {border-top-color:#dc2626 !important;}
+.ad-health-page .ad-health-kpi-unavailable .ad-kpi-label {color:#b91c1c !important;}
+.ad-health-page .ad-health-legend .stopped {color:#b91c1c;}
+.ad-health-page .ad-health-list-row.down::before {background:#b91c1c;}
+.ad-health-page .ad-health-list-row.down .ad-health-app-dot {background:#b91c1c;}
+.ad-health-page .ad-health-unified-badge {display:inline-flex;align-items:center;gap:6px;max-width:100%;padding:5px 9px;border-radius:999px;font-size:10.5px;font-weight:700;line-height:1.25;white-space:normal;overflow-wrap:normal;}
+.ad-health-page .ad-health-badge-dot {display:inline-block;width:7px;height:7px;flex:0 0 7px;border-radius:50%;background:currentColor;}
+.ad-health-page .ad-health-unified-badge.healthy {color:#168a35;background:#dff3e5;}
+.ad-health-page .ad-health-unified-badge.down {color:#b91c1c;background:#fee7e7;}
+.ad-health-page .ad-health-unified-badge.degraded {color:#a85a00;background:#fff1d6;}
+.ad-health-page .ad-health-unified-badge.restricted {color:#2056a2;background:#e4efff;}
+.ad-health-page .ad-health-unified-badge.unknown {color:#536985;background:#e8eef6;}
+.ad-health-page .ad-health-list-header,
+.ad-health-page .ad-health-list-row {grid-template-columns:minmax(185px,26fr) minmax(115px,14fr) minmax(75px,10fr) minmax(112px,13fr) minmax(130px,17fr) minmax(105px,12fr) minmax(85px,8fr) !important;gap:8px;min-width:920px;align-items:center;}
+.ad-health-page .ad-health-list-header > *,
+.ad-health-page .ad-health-list-row > * {min-width:0;}
+.ad-health-page .ad-health-status-cell {display:flex;align-items:center;justify-content:flex-start;min-width:0;}
+.ad-health-page .ad-health-response,
+.ad-health-page .ad-health-row-meta,
+.ad-health-page .ad-health-owner,
+.ad-health-page .ad-health-azure-severity {min-width:0;text-align:left;align-self:center;}
+.ad-health-page .ad-health-row-meta strong {white-space:nowrap;font-size:10px;}
+.ad-health-page .ad-health-owner strong,
+.ad-health-page .ad-health-owner small {overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;max-width:100%;}
+.ad-health-page .ad-health-row-action {display:flex;align-items:center;justify-content:center;}
+.ad-health-page .ad-health-row-action .ad-btn-mini {min-width:75px;}
+.ad-health-page .ad-health-list {overflow-x:auto;}
+.ad-health-page .ad-health-list-panel {min-width:0;overflow:hidden;}
+.ad-health-page .ad-health-list-header {overflow-x:auto;scrollbar-width:none;}
+@media(max-width:1180px){.ad-health-page .ad-health-workspace {grid-template-columns:minmax(0,1fr) !important;}}
