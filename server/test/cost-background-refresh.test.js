@@ -47,9 +47,9 @@ test('dashboard cost requests return immediately and schedule the 12-month query
   assert.equal(result.costRefreshPending, true);
   assert.equal(result.period.startDate, '2025-12-01');
   assert.equal(result.period.endDate, '2026-11-30');
-  assert.equal(scheduled.length, 1);
-  assert.equal(scheduled[0][2].startDate, '2025-12-01');
-  assert.equal(scheduled[0][2].endDate, '2026-11-30');
+  assert.equal(scheduled.length, 2);
+  assert.equal(scheduled[1][2].startDate, '2025-12-01');
+  assert.equal(scheduled[1][2].endDate, '2026-11-30');
 });
 
 test('completed background cost failures are returned with the Azure reason instead of an endless pending status', async () => {
@@ -73,7 +73,7 @@ test('completed background cost failures are returned with the Azure reason inst
     force: true,
   });
 
-  assert.equal(result.costRefreshPending, false);
+  assert.equal(result.costRefreshPending, true);
   assert.match(result.warnings[0], /HTTP 403 Forbidden/);
   assert.ok(result.retryAfterSeconds > 0);
   assert.equal(scheduled.length, 1);

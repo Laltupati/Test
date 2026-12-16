@@ -23,7 +23,6 @@
  */
 
 const { getAccessToken } = require('./azureCredential');
-const dailyLedger = require('./costDailyLedger');
 const historicalWorker = require('./costCollectionWorker');
 
 const SUBSCRIPTION_ID = process.env.AZURE_SUBSCRIPTION_ID;
@@ -223,7 +222,6 @@ function persistSuccessfulCostCache(key, data) {
     let existing = {};
     try { if (fs.existsSync(COST_CACHE_FILE)) existing = JSON.parse(fs.readFileSync(COST_CACHE_FILE, 'utf8')) || {}; } catch { existing = {}; }
     existing[key] = { at: Date.now(), data };
-    dailyLedger.ingest(SUBSCRIPTION_ID, data);
     const entries = Object.entries(existing).sort((a,b) => Number(b[1]?.at||0) - Number(a[1]?.at||0));
     fs.writeFileSync(COST_CACHE_FILE, JSON.stringify(Object.fromEntries(entries)));
   } catch (err) {
@@ -1837,21 +1835,6 @@ async function getCostIntelligence(useCases = [], options = {}) {
   if (!SUBSCRIPTION_ID) return { configured: false, reason: 'AZURE_SUBSCRIPTION_ID is not configured.' };
 
   const period = normalizePeriod(options);
-  if (!options._backgroundRefresh && !options.force) {
-    const scopeGroups = uniqueResourceGroups(discoverResourceGroups(useCases, parseAppMap()));
-    const covered = dailyLedger.get(SUBSCRIPTION_ID, period, scopeGroups, INCLUDE_ALL_RESOURCE_GROUPS);
-    if (covered) {
-      return {
-        configured: true, costAvailable: true, costQuerySource: 'validated-daily-ledger',
-        period, totalCost: covered.totalCost, currency: covered.currency,
-        dailyCost: covered.dailyCost, asOf: covered.asOf, stale: true, partial: true,
-        resourceGroups: scopeGroups, allSubscriptionResourceGroups: INCLUDE_ALL_RESOURCE_GROUPS,
-        resourceCount: null, resourceGroupCount: scopeGroups.length,
-        sourceStatus: { cost: 'cached', daily: 'cached', distributions: 'deferred' },
-        warnings: ['Cost calculated from verified cached daily ActualCost records. Resource attribution is not available from this aggregate.'],
-      };
-    }
-  }
   if (options.backgroundCostRefreshOnly && !options._backgroundRefresh) {
     const saved = findCachedCostSnapshot(useCases, period);
     if (!saved) scheduleHistoricalCostCollection(useCases, period);
@@ -1928,6 +1911,13 @@ async function getCostIntelligence(useCases = [], options = {}) {
       return { ...failedRefresh.result, collectionStatus: 'pending', costRefreshPending: true, retryAfterSeconds: Math.ceil(failedRetryMs / 1000) };
     }
 
+    // A first-time selection must actually start an Azure collection attempt.
+    // The historical worker remains responsible for retrying if it fails.
+    if (!backgroundCostRefreshes.has(refreshKey) && throttleRemainingMs() === 0) {
+      scheduleBackgroundCostRefresh(refreshKey, useCases, {
+        startDate: period.startDate, endDate: period.endDate,
+      });
+    }
     return {
       configured: true,
       costAvailable: false,
