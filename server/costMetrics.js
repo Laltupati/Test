@@ -23,6 +23,7 @@
  */
 
 const { getAccessToken } = require('./azureCredential');
+const historicalLedger = require('./costDailyLedger');
 const historicalWorker = require('./costCollectionWorker');
 
 const SUBSCRIPTION_ID = process.env.AZURE_SUBSCRIPTION_ID;
@@ -222,6 +223,9 @@ function persistSuccessfulCostCache(key, data) {
     let existing = {};
     try { if (fs.existsSync(COST_CACHE_FILE)) existing = JSON.parse(fs.readFileSync(COST_CACHE_FILE, 'utf8')) || {}; } catch { existing = {}; }
     existing[key] = { at: Date.now(), data };
+    if (data?.period?.endDate < new Date(Date.now() - 86400000).toISOString().slice(0, 10)) {
+      historicalLedger.ingest(SUBSCRIPTION_ID, data);
+    }
     const entries = Object.entries(existing).sort((a,b) => Number(b[1]?.at||0) - Number(a[1]?.at||0));
     fs.writeFileSync(COST_CACHE_FILE, JSON.stringify(Object.fromEntries(entries)));
   } catch (err) {
@@ -1835,6 +1839,25 @@ async function getCostIntelligence(useCases = [], options = {}) {
   if (!SUBSCRIPTION_ID) return { configured: false, reason: 'AZURE_SUBSCRIPTION_ID is not configured.' };
 
   const period = normalizePeriod(options);
+  if (!options._backgroundRefresh && !options.force &&
+      period.endDate < new Date(Date.now() - 86400000).toISOString().slice(0, 10)) {
+    const configuredGroups = uniqueResourceGroups(discoverResourceGroups(useCases, parseAppMap()));
+    const covered = historicalLedger.get(SUBSCRIPTION_ID, period, configuredGroups, INCLUDE_ALL_RESOURCE_GROUPS);
+    if (covered) {
+      return {
+        configured: true, costAvailable: true, costQuerySource: 'validated-daily-ledger',
+        period, totalCost: covered.totalCost, currency: covered.currency,
+        dailyCost: covered.dailyCost, asOf: covered.asOf,
+        resourceGroups: configuredGroups, resourceGroupCount: configuredGroups.length,
+        allSubscriptionResourceGroups: INCLUDE_ALL_RESOURCE_GROUPS,
+        partial: true, stale: true, costRefreshPending: false,
+        resourceAttributedCost: null, resourceCount: null,
+        byService: [], byRegion: [], byResourceGroup: [], resources: [],
+        sourceStatus: { cost: 'cached', daily: 'cached', distributions: 'deferred' },
+        warnings: ['Historical ActualCost calculated from fully validated daily cache. Resource attribution is unavailable for this aggregated range.'],
+      };
+    }
+  }
   if (options.backgroundCostRefreshOnly && !options._backgroundRefresh) {
     const saved = findCachedCostSnapshot(useCases, period);
     if (!saved) scheduleHistoricalCostCollection(useCases, period);
@@ -1882,13 +1905,10 @@ async function getCostIntelligence(useCases = [], options = {}) {
           warnings: [...new Set([...(saved.data.warnings || []), ...failedRefresh.result.warnings])],
         };
       }
-      // Completed historical periods with verified costs are served from cache.
-      // Current-month behavior is intentionally unchanged.
-      const completedHistorical = period.endDate < new Date(Date.now() - 86400000).toISOString().slice(0, 10);
-      const refreshDue = !completedHistorical && (
-        options.force || ageMs >= COST_BACKGROUND_REFRESH_AFTER_MS ||
-        (saved.data.costRefreshPending && !refreshInFlight) || !saved.data.monthlyTrendAttempted
-      );
+      const refreshDue = options.force
+        || ageMs >= COST_BACKGROUND_REFRESH_AFTER_MS
+        || (saved.data.costRefreshPending && !refreshInFlight)
+        || !saved.data.monthlyTrendAttempted;
       if (!refreshDue) {
         return {
           ...saved.data,
