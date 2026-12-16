@@ -89,7 +89,7 @@ test('a subscription throttle cooldown blocks forced queries for new date ranges
   });
 
   assert.equal(result.costAvailable, false);
-  assert.equal(result.costRefreshPending, false);
+  assert.equal(result.costRefreshPending, true);
   assert.equal(result.throttled, true);
   assert.equal(result.retryAfterSeconds, 300);
   assert.equal(scheduled.length, 1);
