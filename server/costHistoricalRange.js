@@ -1,46 +1,45 @@
 'use strict';
-// Derive a historical subset ONLY from a validated, fully covered daily series.
+// Only derive subsets when every daily amount is present and reconciles to Azure's verified total.
 function dates(start, end) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(start || '') || !/^\d{4}-\d{2}-\d{2}$/.test(end || '') || start > end) return [];
-  const from = Date.parse(start + 'T00:00:00Z'), to = Date.parse(end + 'T00:00:00Z');
-  if (!Number.isFinite(from) || !Number.isFinite(to) || (to-from)/86400000 > 365) return [];
-  const out=[];
-  for (let t=from;t<=to;t+=86400000) out.push(new Date(t).toISOString().slice(0,10));
+  const a = Date.parse(start + 'T00:00:00Z'), b = Date.parse(end + 'T00:00:00Z');
+  if (!Number.isFinite(a) || !Number.isFinite(b) || (b - a) / 86400000 > 365) return [];
+  const out = [];
+  for (let t = a; t <= b; t += 86400000) out.push(new Date(t).toISOString().slice(0,10));
   return out;
 }
 function scope(groups, all) {
-  return all ? '*' : [...new Set((groups||[]).map(x=>String(x).toLowerCase()))].sort().join('|');
+  return all ? '*' : [...new Set((groups || []).map(g => String(g).toLowerCase()))].sort().join('|');
 }
 function derive(candidates, period, groups, all) {
-  const needed=dates(period.startDate,period.endDate);
-  if (!needed.length) return null;
+  const requested = dates(period.startDate, period.endDate);
+  if (!requested.length) return null;
   for (const candidate of candidates) {
-    const s=candidate?.data || candidate;
-    if (!s?.costAvailable || !Number.isFinite(Number(s.totalCost)) || !s.period || !Array.isArray(s.dailyCost)) continue;
-    if (scope(s.resourceGroups,s.allSubscriptionResourceGroups)!==scope(groups,all)) continue;
-    const covered=dates(s.period.startDate,s.period.endDate);
-    if (!covered.length || !needed.every(d=>covered.includes(d))) continue;
-    const daily=new Map();
-    let valid=true;
-    for (const row of s.dailyCost) {
-      if (!covered.includes(row.date) || !Number.isFinite(Number(row.amount))) {valid=false;break;}
-      daily.set(row.date,(daily.get(row.date)||0)+Number(row.amount));
+    const snap = candidate?.data || candidate;
+    if (!snap?.costAvailable || !Number.isFinite(Number(snap.totalCost)) || !Array.isArray(snap.dailyCost)) continue;
+    if (scope(snap.resourceGroups, snap.allSubscriptionResourceGroups) !== scope(groups, all)) continue;
+    const fullDates = dates(snap.period?.startDate, snap.period?.endDate);
+    if (!fullDates.length || !requested.every(d => fullDates.includes(d))) continue;
+    const byDay = new Map();
+    let valid = true;
+    for (const row of snap.dailyCost) {
+      if (!fullDates.includes(row.date) || !Number.isFinite(Number(row.amount))) { valid = false; break; }
+      byDay.set(row.date, (byDay.get(row.date) || 0) + Number(row.amount));
     }
-    if (!valid || !covered.every(d=>daily.has(d))) continue;
-    const full=covered.reduce((sum,d)=>sum+daily.get(d),0);
-    if (Math.abs(full-Number(s.totalCost))>0.02) continue;
-    const rows=needed.map(date=>({date,amount:Math.round(daily.get(date)*100)/100,currency:s.currency||'USD'}));
+    if (!valid || !fullDates.every(d => byDay.has(d))) continue;
+    if (Math.abs(fullDates.reduce((sum,d) => sum + byDay.get(d),0) - Number(snap.totalCost)) > 0.02) continue;
+    const dailyCost = requested.map(date => ({date, amount: Math.round(byDay.get(date)*100)/100, currency:snap.currency||'USD'}));
     return {
-      configured:true,costAvailable:true,costQuerySource:'verified-historical-daily-snapshot',
-      period:{...period},totalCost:Math.round(rows.reduce((sum,r)=>sum+r.amount,0)*100)/100,
-      currency:s.currency||'USD',dailyCost:rows,asOf:s.asOf,
-      resourceGroups:groups,allSubscriptionResourceGroups:all,stale:true,partial:true,
-      costRefreshPending:false,resourceAttributedCost:null,resourceCount:null,
-      byService:[],byRegion:[],byResourceGroup:[],resources:[],
+      configured:true, costAvailable:true, costQuerySource:'verified-historical-daily-snapshot',
+      period, totalCost:Math.round(dailyCost.reduce((sum,r) => sum+r.amount,0)*100)/100,
+      currency:snap.currency||'USD', dailyCost, asOf:snap.asOf,
+      resourceGroups:groups, allSubscriptionResourceGroups:all,
+      resourceCount:null, resourceAttributedCost:null, byService:[], byRegion:[], byResourceGroup:[], resources:[],
+      stale:true, partial:true, costRefreshPending:false,
       sourceStatus:{cost:'cached',daily:'cached',distributions:'deferred'},
-      warnings:['Verified historical daily costs reused from a larger cached period. Resource attribution is not available for this derived range.'],
+      warnings:['Verified historical daily costs reused from a larger cached period. Resource attribution is unavailable for this derived range.'],
     };
   }
   return null;
 }
-module.exports={derive,dates,scope};
+module.exports = {derive, dates, scope};

@@ -1836,13 +1836,13 @@ async function getCostIntelligence(useCases = [], options = {}) {
   if (!SUBSCRIPTION_ID) return { configured: false, reason: 'AZURE_SUBSCRIPTION_ID is not configured.' };
 
   const period = normalizePeriod(options);
-  // Historical-only fast path. Never modify the working current-month query.
+  // Historical-only reuse: never change the working current-month collection path.
   if (!options._backgroundRefresh && !options.force &&
       period.endDate < new Date(Date.now() - 86400000).toISOString().slice(0,10)) {
-    const configuredGroups = uniqueResourceGroups(discoverResourceGroups(useCases, parseAppMap()));
-    const candidates = [...lastSuccessful.values(), ...[...cache.values()].map(entry=>entry.data)];
-    const derived = historicalRange.derive(candidates,period,configuredGroups,INCLUDE_ALL_RESOURCE_GROUPS);
-    if (derived) return derived;
+    const groups = uniqueResourceGroups(discoverResourceGroups(useCases, parseAppMap()));
+    const candidates = [...lastSuccessful.values(), ...[...cache.values()].map(entry => entry.data)];
+    const reused = historicalRange.derive(candidates, period, groups, INCLUDE_ALL_RESOURCE_GROUPS);
+    if (reused) return reused;
   }
   if (options.backgroundCostRefreshOnly && !options._backgroundRefresh) {
     const saved = findCachedCostSnapshot(useCases, period);
