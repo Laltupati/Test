@@ -23,7 +23,9 @@
  */
 
 const { getAccessToken } = require('./azureCredential');
+const historicalRange = require('./costHistoricalRange');
 const historicalWorker = require('./costCollectionWorker');
+const dailyLedger = require('./costDailyLedger');
 
 const SUBSCRIPTION_ID = process.env.AZURE_SUBSCRIPTION_ID;
 const LEGACY_RESOURCE_GROUP = process.env.AZURE_COST_RESOURCE_GROUP;
@@ -102,29 +104,21 @@ function findCachedCostSnapshot(useCases, period) {
 
 // First-time historical selections enqueue a retryable, durable collection job.
 // A completed exact-period snapshot is persisted by getCostIntelligence.
-function historicalJobKey(useCases, period) {
-  const groups = INCLUDE_ALL_RESOURCE_GROUPS ? '*' : uniqueResourceGroups(discoverResourceGroups(useCases, parseAppMap())).map(rgKey).sort().join(',');
-  return `historical:${SUBSCRIPTION_ID}:${groups}:${period.startDate}|${period.endDate}`;
-}
 function scheduleHistoricalCostCollection(useCases, period) {
-  return historicalWorker.schedule(historicalJobKey(useCases, period), { startDate: period.startDate, endDate: period.endDate });
-}
-// The worker's schedule() does not accept an execution callback. Register the
-// actual handler once, so persisted jobs also resume after a process restart.
-historicalWorker.register(async job => {
-  const { useCases } = require('./data');
-  const period = normalizePeriod({ startDate: job.startDate, endDate: job.endDate });
-  const cached = findCachedCostSnapshot(useCases, period);
-  if (cached && !cached.data.costDetailsPending) return { complete: true };
-  if (throttleRemainingMs() > 0) return { retryAfterMs: throttleRemainingMs() };
-  const result = await getCostIntelligence(useCases, {
-    startDate: period.startDate, endDate: period.endDate,
-    force: true, _backgroundRefresh: true, includeLlmBilling: false,
+  const groups = INCLUDE_ALL_RESOURCE_GROUPS ? '*' : uniqueResourceGroups(discoverResourceGroups(useCases, parseAppMap())).map(rgKey).sort().join(',');
+  const key = `historical:${SUBSCRIPTION_ID}:${groups}:${period.startDate}|${period.endDate}`;
+  historicalWorker.schedule(key, { startDate: period.startDate, endDate: period.endDate }, async () => {
+    if (throttleRemainingMs() > 0) return { retryAfterMs: throttleRemainingMs() };
+    const existing = findCachedCostSnapshot(useCases, period);
+    if (existing && !existing.data.costRefreshPending) return { complete: true };
+    const result = await getCostIntelligence(useCases, {
+      startDate: period.startDate, endDate: period.endDate,
+      force: true, _backgroundRefresh: true,
+    });
+    if (hasUsableCostSnapshot(result) && !result.costDetailsPending) return { complete: true };
+    return { retryAfterMs: Math.max(throttleRemainingMs(), Number(result?.retryAfterSeconds || 60) * 1000) };
   });
-  if (hasUsableCostSnapshot(result) && !result.costDetailsPending) return { complete: true };
-  if (result?.configured === false) return { terminal: true, reason: result.reason };
-  return { retryAfterMs: Math.max(throttleRemainingMs(), Number(result?.retryAfterSeconds || 60) * 1000) };
-});
+}
 
 function scheduleBackgroundCostRefresh(key, useCases, options) {
   if (backgroundCostRefreshes.has(key)) return;
@@ -230,11 +224,7 @@ function persistSuccessfulCostCache(key, data) {
     let existing = {};
     try { if (fs.existsSync(COST_CACHE_FILE)) existing = JSON.parse(fs.readFileSync(COST_CACHE_FILE, 'utf8')) || {}; } catch { existing = {}; }
     existing[key] = { at: Date.now(), data };
-    if (data?.costAvailable && Array.isArray(data.dailyCost) && data.dailyCost.length) {
-      const accepted = dailyLedger.ingest(SUBSCRIPTION_ID, data);
-      if (accepted) console.info('[cost-ledger] Verified daily coverage stored', data.period?.startDate, data.period?.endDate);
-    }
-    const entries = Object.entries(existing).sort((a,b) => Number(b[1]?.at||0) - Number(a[1]?.at||0)).slice(0, 12);
+    const entries = Object.entries(existing).sort((a,b) => Number(b[1]?.at||0) - Number(a[1]?.at||0));
     fs.writeFileSync(COST_CACHE_FILE, JSON.stringify(Object.fromEntries(entries)));
   } catch (err) {
     console.warn('[cost] Unable to persist cost cache:', err.message);
@@ -1847,26 +1837,17 @@ async function getCostIntelligence(useCases = [], options = {}) {
   if (!SUBSCRIPTION_ID) return { configured: false, reason: 'AZURE_SUBSCRIPTION_ID is not configured.' };
 
   const period = normalizePeriod(options);
+  // Historical-only reuse: never change the working current-month collection path.
   if (!options._backgroundRefresh && !options.force &&
       period.endDate < new Date(Date.now() - 86400000).toISOString().slice(0,10)) {
-      const saved = findCachedCostSnapshot(useCases, period);
-      if (saved && !saved.data.costDetailsPending) return { ...saved.data, stale: true, costRefreshPending: false };
-      const groups = uniqueResourceGroups(discoverResourceGroups(useCases, parseAppMap()));
-      const ledgerResult = dailyLedger.get(SUBSCRIPTION_ID, period, groups, INCLUDE_ALL_RESOURCE_GROUPS);
-      if (ledgerResult) return {
-        configured: true, costAvailable: true, period, totalCost: ledgerResult.totalCost,
-        currency: ledgerResult.currency, dailyCost: ledgerResult.dailyCost, asOf: ledgerResult.asOf,
-        costQuerySource: 'validated-daily-ledger', resourceGroups: groups,
-        allSubscriptionResourceGroups: INCLUDE_ALL_RESOURCE_GROUPS,
-        resourceAttributedCost: null, resourceCount: null, byService: [], byRegion: [],
-        byResourceGroup: [], resources: [], partial: true, stale: true,
-        costRefreshPending: false, sourceStatus: { cost: 'cached', daily: 'cached', distributions: 'deferred' },
-        warnings: ['Historical ActualCost calculated from verified daily records; resource attribution unavailable for this subset.'],
-      };
+    const groups = uniqueResourceGroups(discoverResourceGroups(useCases, parseAppMap()));
+    const candidates = [...lastSuccessful.values(), ...[...cache.values()].map(entry => entry.data)];
+    const reused = historicalRange.derive(candidates, period, groups, INCLUDE_ALL_RESOURCE_GROUPS);
+    if (reused) return reused;
   }
   if (options.backgroundCostRefreshOnly && !options._backgroundRefresh) {
     const saved = findCachedCostSnapshot(useCases, period);
-    if (!saved && period.endDate < new Date(Date.now() - 86400000).toISOString().slice(0,10)) scheduleHistoricalCostCollection(useCases, period);
+    if (!saved) scheduleHistoricalCostCollection(useCases, period);
     const refreshKey = `background-query:${period.startDate}|${period.endDate}`;
     const failedRefresh = backgroundCostResults.get(refreshKey);
     const failedRetryMs = failedRefresh
@@ -1911,8 +1892,10 @@ async function getCostIntelligence(useCases = [], options = {}) {
           warnings: [...new Set([...(saved.data.warnings || []), ...failedRefresh.result.warnings])],
         };
       }
-      const historicalComplete = period.endDate < new Date(Date.now()-86400000).toISOString().slice(0,10);
-      const refreshDue = !historicalComplete && (options.force || ageMs >= COST_BACKGROUND_REFRESH_AFTER_MS || (saved.data.costRefreshPending && !refreshInFlight) || !saved.data.monthlyTrendAttempted);
+      const refreshDue = options.force
+        || ageMs >= COST_BACKGROUND_REFRESH_AFTER_MS
+        || (saved.data.costRefreshPending && !refreshInFlight)
+        || !saved.data.monthlyTrendAttempted;
       if (!refreshDue) {
         return {
           ...saved.data,
