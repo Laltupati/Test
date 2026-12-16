@@ -1882,10 +1882,13 @@ async function getCostIntelligence(useCases = [], options = {}) {
           warnings: [...new Set([...(saved.data.warnings || []), ...failedRefresh.result.warnings])],
         };
       }
-      const refreshDue = options.force
-        || ageMs >= COST_BACKGROUND_REFRESH_AFTER_MS
-        || (saved.data.costRefreshPending && !refreshInFlight)
-        || !saved.data.monthlyTrendAttempted;
+      // Completed historical periods with verified costs are served from cache.
+      // Current-month behavior is intentionally unchanged.
+      const completedHistorical = period.endDate < new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+      const refreshDue = !completedHistorical && (
+        options.force || ageMs >= COST_BACKGROUND_REFRESH_AFTER_MS ||
+        (saved.data.costRefreshPending && !refreshInFlight) || !saved.data.monthlyTrendAttempted
+      );
       if (!refreshDue) {
         return {
           ...saved.data,
@@ -1911,13 +1914,6 @@ async function getCostIntelligence(useCases = [], options = {}) {
       return { ...failedRefresh.result, collectionStatus: 'pending', costRefreshPending: true, retryAfterSeconds: Math.ceil(failedRetryMs / 1000) };
     }
 
-    // A first-time selection must actually start an Azure collection attempt.
-    // The historical worker remains responsible for retrying if it fails.
-    if (!backgroundCostRefreshes.has(refreshKey) && throttleRemainingMs() === 0) {
-      scheduleBackgroundCostRefresh(refreshKey, useCases, {
-        startDate: period.startDate, endDate: period.endDate,
-      });
-    }
     return {
       configured: true,
       costAvailable: false,
