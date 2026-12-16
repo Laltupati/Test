@@ -104,21 +104,29 @@ function findCachedCostSnapshot(useCases, period) {
 
 // First-time historical selections enqueue a retryable, durable collection job.
 // A completed exact-period snapshot is persisted by getCostIntelligence.
-function scheduleHistoricalCostCollection(useCases, period) {
+function historicalJobKey(useCases, period) {
   const groups = INCLUDE_ALL_RESOURCE_GROUPS ? '*' : uniqueResourceGroups(discoverResourceGroups(useCases, parseAppMap())).map(rgKey).sort().join(',');
-  const key = `historical:${SUBSCRIPTION_ID}:${groups}:${period.startDate}|${period.endDate}`;
-  historicalWorker.schedule(key, { startDate: period.startDate, endDate: period.endDate }, async () => {
-    if (throttleRemainingMs() > 0) return { retryAfterMs: throttleRemainingMs() };
-    const existing = findCachedCostSnapshot(useCases, period);
-    if (existing && !existing.data.costRefreshPending) return { complete: true };
-    const result = await getCostIntelligence(useCases, {
-      startDate: period.startDate, endDate: period.endDate,
-      force: true, _backgroundRefresh: true,
-    });
-    if (hasUsableCostSnapshot(result) && !result.costDetailsPending) return { complete: true };
-    return { retryAfterMs: Math.max(throttleRemainingMs(), Number(result?.retryAfterSeconds || 60) * 1000) };
-  });
+  return `historical:${SUBSCRIPTION_ID}:${groups}:${period.startDate}|${period.endDate}`;
 }
+function scheduleHistoricalCostCollection(useCases, period) {
+  return historicalWorker.schedule(historicalJobKey(useCases, period), { startDate: period.startDate, endDate: period.endDate });
+}
+// Register once: schedule() only queues a job, it does not accept a callback.
+historicalWorker.register(async job => {
+  if (throttleRemainingMs() > 0) return { retryAfterMs: throttleRemainingMs() };
+  const period = normalizePeriod({startDate:job.startDate,endDate:job.endDate});
+  const loaded = require('./data');
+  const useCases = Array.isArray(loaded) ? loaded : (Array.isArray(loaded.useCases) ? loaded.useCases : []);
+  const saved = findCachedCostSnapshot(useCases,period);
+  if (saved && !saved.data.costDetailsPending && !saved.data.costRefreshPending) return {complete:true};
+  const result = await getCostIntelligence(useCases,{startDate:period.startDate,endDate:period.endDate,force:true,_backgroundRefresh:true,includeLlmBilling:false});
+  if (hasUsableCostSnapshot(result) && !result.costDetailsPending) {
+    const persisted = findCachedCostSnapshot(useCases, period);
+    if (persisted && !persisted.data.costDetailsPending) return {complete:true};
+  }
+  if (result?.configured === false) return {terminal:true,reason:result.reason};
+  return {retryAfterMs:Math.max(throttleRemainingMs(),Number(result?.retryAfterSeconds||60)*1000)};
+});
 
 function scheduleBackgroundCostRefresh(key, useCases, options) {
   if (backgroundCostRefreshes.has(key)) return;
@@ -225,7 +233,14 @@ function persistSuccessfulCostCache(key, data) {
     try { if (fs.existsSync(COST_CACHE_FILE)) existing = JSON.parse(fs.readFileSync(COST_CACHE_FILE, 'utf8')) || {}; } catch { existing = {}; }
     existing[key] = { at: Date.now(), data };
     const entries = Object.entries(existing).sort((a,b) => Number(b[1]?.at||0) - Number(a[1]?.at||0));
-    fs.writeFileSync(COST_CACHE_FILE, JSON.stringify(Object.fromEntries(entries)));
+    const tmp = `${COST_CACHE_FILE}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(entries)));
+    fs.renameSync(tmp, COST_CACHE_FILE);
+    // Daily ledger is optional; failure must never invalidate exact-range persistence.
+    if (data?.costAvailable && Array.isArray(data.dailyCost) && data.dailyCost.length) {
+      try { dailyLedger.ingest(SUBSCRIPTION_ID, data); }
+      catch (ledgerError) { console.warn('[cost-ledger] optional ingestion failed:', ledgerError.message); }
+    }
   } catch (err) {
     console.warn('[cost] Unable to persist cost cache:', err.message);
   }
@@ -1847,7 +1862,7 @@ async function getCostIntelligence(useCases = [], options = {}) {
   }
   if (options.backgroundCostRefreshOnly && !options._backgroundRefresh) {
     const saved = findCachedCostSnapshot(useCases, period);
-    if (!saved) scheduleHistoricalCostCollection(useCases, period);
+    if (!saved && period.endDate < new Date(Date.now()-86400000).toISOString().slice(0,10)) scheduleHistoricalCostCollection(useCases, period);
     const refreshKey = `background-query:${period.startDate}|${period.endDate}`;
     const failedRefresh = backgroundCostResults.get(refreshKey);
     const failedRetryMs = failedRefresh
