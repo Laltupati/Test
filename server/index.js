@@ -1187,6 +1187,8 @@ app.get('/api/admin/cost', requireEntraAuth, async (req, res) => {
   }
 });
 adminHealth.startMonitoring(useCases);
+// Collect the last 6 months of Azure cost in the background so any dashboard date range is served locally (no on-demand Cost Management calls).
+costMetrics.startCostWarehouse();
 
 const clientBuildPath = path.join(__dirname, '../client/dist');
 app.use(express.static(clientBuildPath));

@@ -26,6 +26,7 @@ const { getAccessToken } = require('./azureCredential');
 const historicalRange = require('./costHistoricalRange');
 const historicalWorker = require('./costCollectionWorker');
 const dailyLedger = require('./costDailyLedger');
+const costWarehouse = require('./costWarehouse');
 
 const SUBSCRIPTION_ID = process.env.AZURE_SUBSCRIPTION_ID;
 const LEGACY_RESOURCE_GROUP = process.env.AZURE_COST_RESOURCE_GROUP;
@@ -39,6 +40,15 @@ const COST_MONTHLY_TREND_RETRY_MS = 60 * 1000;
 const COST_RETRY_ATTEMPTS = Math.max(1, Number(process.env.AZURE_COST_RETRY_ATTEMPTS || 2));
 const COST_RETRY_BASE_MS = Math.max(500, Number(process.env.AZURE_COST_RETRY_BASE_MS || 3000));
 const COST_THROTTLE_COOLDOWN_MS = Math.max(5 * 60 * 1000, Number(process.env.AZURE_COST_THROTTLE_COOLDOWN_MS || 10 * 60 * 1000));
+// Local cost warehouse (see costWarehouse.js). Dashboard ranges are answered from locally
+// stored daily rows; Azure is only contacted by the background sync, never by a page request.
+const WAREHOUSE_ENABLED = String(process.env.AZURE_COST_WAREHOUSE || 'true').toLowerCase() !== 'false';
+const WH_CURRENT_REFRESH_MS = Math.max(15 * 60000, Number(process.env.AZURE_COST_WAREHOUSE_CURRENT_REFRESH_MS || 60 * 60000));
+const WH_PREVIOUS_REFRESH_MS = Math.max(60 * 60000, Number(process.env.AZURE_COST_WAREHOUSE_PREVIOUS_REFRESH_MS || 6 * 60 * 60000));
+const WH_OLDER_REFRESH_MS = Math.max(6 * 60 * 60000, Number(process.env.AZURE_COST_WAREHOUSE_OLDER_REFRESH_MS || 7 * 24 * 60 * 60000));
+const WH_REPORT_TIMEOUT_MS = Math.max(60000, Number(process.env.AZURE_COST_WAREHOUSE_REPORT_TIMEOUT_MS || 12 * 60000));
+const WH_MANUAL_REFRESH_MIN_GAP_MS = 5 * 60000;
+const WH_MONTH_GAP_MS = Math.max(0, Number(process.env.AZURE_COST_WAREHOUSE_MONTH_GAP_MS ?? 3000));
 const COST_API_VERSION = process.env.AZURE_COST_API_VERSION || '2025-03-01';
 const COST_CACHE_FILE = process.env.AZURE_COST_CACHE_FILE || '/home/data/genai-playground-cost-cache.json';
 const COST_THROTTLE_FILE = process.env.AZURE_COST_THROTTLE_FILE || '/home/data/genai-playground-cost-throttle.json';
@@ -712,6 +722,156 @@ async function tryCostDetailsReportFallback(resourceGroups, period, allSubscript
   return aggregateCostDetailsRows(detailRows);
 }
 
+// ---------------------------------------------------------------------------
+// Cost warehouse sync engine
+// ---------------------------------------------------------------------------
+let whStarted = false;
+let whRunning = false;
+let whBackoffUntil = 0;
+let whLastError = null;
+let whVersion = 0;
+let whLastManualAt = 0;
+let whForceCurrentMonth = false;
+
+function warehouseIsReady(period) { return WAREHOUSE_ENABLED && costWarehouse.missingMonths(period).length === 0; }
+function warehouseActive() { return WAREHOUSE_ENABLED && whStarted; }
+function warehouseWindowMonths(now = new Date()) {
+  const p = defaultMonthlyCostTrendPeriod(now);
+  return costWarehouse.monthsInRange(p.startDate, p.endDate);
+}
+function resourceTypeFromId(resourceId) {
+  const m = String(resourceId || '').match(/\/providers\/([^/]+)\/([^/]+)/i);
+  return m ? `${m[1]}/${m[2]}` : 'Unknown';
+}
+function warehouseDueMonths(now = Date.now()) {
+  const months = warehouseWindowMonths(new Date(now));
+  const current = months[months.length - 1];
+  const previous = months[months.length - 2];
+  return months.filter(m => {
+    if (!costWarehouse.hasMonth(m)) return true;
+    if (m === current && whForceCurrentMonth) return true;
+    const limit = m === current ? WH_CURRENT_REFRESH_MS : m === previous ? WH_PREVIOUS_REFRESH_MS : WH_OLDER_REFRESH_MS;
+    return costWarehouse.monthAgeMs(m, now) >= limit;
+  }).sort((a, b) => b.localeCompare(a)); // current month first so recent ranges become usable earliest
+}
+function warehouseStatus() {
+  const base = costWarehouse.status(warehouseWindowMonths());
+  return { ...base, enabled: WAREHOUSE_ENABLED, syncing: whRunning, lastError: whLastError,
+    backoffSeconds: Math.max(0, Math.ceil((whBackoffUntil - Date.now()) / 1000)) };
+}
+
+// One calendar month of subscription-wide ActualCost rows.
+// Primary: Cost Details report (built for bulk data, not subject to Query API quotas).
+// Fallback: one daily, meter-level Query API call for that month.
+async function warehouseFetchMonth(month) {
+  const segment = costWarehouse.monthBounds(month);
+  const today = new Date().toISOString().slice(0, 10);
+  if (segment.startDate > today) return { rows: [], source: 'future-month' };
+  if (segment.endDate > today) segment.endDate = today;
+
+  let primaryError = null;
+  const deadline = Date.now() + WH_REPORT_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    let report;
+    try { report = await tryCostDetailsReportMonth([], segment, true); }
+    catch (err) { primaryError = err; break; }
+    if (report?.costAvailable) return { rows: report.detailRows || [], source: 'cost-details-report' };
+    if (report?.pending) {
+      await sleep(Math.min(60000, Math.max(5000, Number(report.retryAfterSeconds || 15) * 1000)));
+      continue;
+    }
+    primaryError = new Error(report?.warning || 'Azure Cost Details report unavailable.');
+    break;
+  }
+  if (!primaryError) primaryError = new Error('Azure Cost Details report is still processing; will resume on the next sync.');
+  if (/\b429\b/.test(String(primaryError.message)) || throttleRemainingMs() > 0) throw primaryError;
+
+  console.warn('[cost-warehouse] Cost Details unavailable for', month, '-', primaryError.message, '- trying a single Query API call.');
+  const rows = await querySubscriptionLlmMeterCost([], segment, true);
+  return { rows: rows.map(r => ({ ...r, resourceType: resourceTypeFromId(r.resourceId) })), source: 'cost-query-daily' };
+}
+
+async function runWarehouseCycle(reason = 'scheduled') {
+  if (!WAREHOUSE_ENABLED || !SUBSCRIPTION_ID || whRunning) return;
+  if (Date.now() < whBackoffUntil) return;
+  costWarehouse.prune(warehouseWindowMonths());
+  const due = warehouseDueMonths();
+  if (!due.length) return;
+  whRunning = true;
+  try {
+    console.info('[cost-warehouse] sync start (' + reason + '): ' + due.join(', '));
+    for (const month of due) {
+      try {
+        const { rows, source } = await warehouseFetchMonth(month);
+        if (month === warehouseWindowMonths().slice(-1)[0]) whForceCurrentMonth = false;
+        costWarehouse.putMonth(month, rows, source);
+        whVersion += 1;
+        whLastError = null;
+        console.info('[cost-warehouse] stored', month, rows.length, 'rows via', source);
+      } catch (err) {
+        whLastError = cleanAzureError(err);
+        const throttled = isCostThrottleError(err) || /\b429\b/.test(String(err?.message));
+        whBackoffUntil = Date.now() + (throttled ? Math.max(15 * 60000, Number(err?.retryAfterMs) || 0) : 5 * 60000);
+        console.warn('[cost-warehouse] sync of', month, 'failed; retrying in', Math.ceil((whBackoffUntil - Date.now()) / 60000), 'min:', whLastError);
+        return; // keep serving what is already stored
+      }
+      await sleep(WH_MONTH_GAP_MS);
+    }
+    costWarehouse.markSynced();
+    whVersion += 1;
+  } finally { whRunning = false; }
+}
+
+function requestWarehouseRefresh() {
+  if (!warehouseActive() || whRunning || Date.now() - whLastManualAt < WH_MANUAL_REFRESH_MIN_GAP_MS) return false;
+  whLastManualAt = Date.now();
+  whForceCurrentMonth = true;
+  runWarehouseCycle('manual').catch(err => console.warn('[cost-warehouse] manual sync failed:', err.message));
+  return true;
+}
+
+function startCostWarehouse() {
+  if (!WAREHOUSE_ENABLED || !SUBSCRIPTION_ID || whStarted) return false;
+  whStarted = true;
+  const kick = reason => runWarehouseCycle(reason).catch(err => console.warn('[cost-warehouse] cycle failed:', err.message));
+  setTimeout(() => kick('startup'), 5000).unref?.();
+  setInterval(() => kick('scheduled'), 10 * 60000).unref?.();
+  console.info('[cost-warehouse] started; window =', warehouseWindowMonths().join(', '));
+  return true;
+}
+
+function warehouseCostLoad(period, resourceGroups, allSubscriptionResourceGroups) {
+  if (!WAREHOUSE_ENABLED) return null;
+  const hit = costWarehouse.query(period, { allResourceGroups: !!allSubscriptionResourceGroups, resourceGroups });
+  if (!hit) return null;
+  const agg = aggregateCostDetailsRows(hit.detailRows);
+  const asOf = hit.asOf || new Date().toISOString();
+  const trend = buildMonthlyCostTrend(
+    costWarehouse.dailyTotals(!!allSubscriptionResourceGroups, resourceGroups), agg.currency, asOf);
+  trend.scopeKey = monthlyCostTrendScopeKey(resourceGroups, allSubscriptionResourceGroups);
+  return {
+    ...agg, source: 'cost-warehouse', warehouseAsOf: asOf, warehouseVersion: whVersion,
+    monthlyCostTrend: trend, monthlyTrendAvailable: true, monthlyTrendAttempted: true,
+    warnings: [], throttled: false, costAvailable: true,
+  };
+}
+
+function warehousePendingResponse(period) {
+  const st = warehouseStatus();
+  const detail = st.lastError ? ` Last sync attempt: ${st.lastError}` : '';
+  return {
+    configured: true, costAvailable: false, collectionStatus: 'pending',
+    costRefreshPending: true, costDetailsPending: false, throttled: false,
+    retryAfterSeconds: 15,
+    period: { startDate: period.startDate, endDate: period.endDate, days: period.days, label: period.label },
+    totalCost: null, currency: 'USD',
+    sourceStatus: { cost: 'pending', daily: 'pending', distributions: 'pending' },
+    warehouse: st,
+    warnings: [`Building the local 6-month Azure cost store (${st.monthsReady} of ${st.monthsTotal} months loaded). This is a one-time background step; ranges appear as soon as their months are stored.${detail}`],
+  };
+}
+
+
 loadPersistentCostCache();
 loadPersistentThrottleState();
 loadPersistentCostDetailsState();
@@ -1249,6 +1409,8 @@ async function querySubscriptionDailySnapshot(resourceGroups, period, allSubscri
 
 async function loadCostRows(resourceGroups, period, allSubscriptionResourceGroups = false, options = {}) {
   const warnings = [];
+  const fromWarehouse = typeof warehouseCostLoad === 'function' ? warehouseCostLoad(period, resourceGroups, allSubscriptionResourceGroups) : null;
+  if (fromWarehouse) return fromWarehouse;
   if (options.costReportOnly) {
     const report = await tryCostDetailsReportFallback(resourceGroups, period, allSubscriptionResourceGroups);
     if (report?.costAvailable) return report;
@@ -1882,8 +2044,24 @@ async function getCostIntelligence(useCases = [], options = {}) {
   if (!SUBSCRIPTION_ID) return { configured: false, reason: 'AZURE_SUBSCRIPTION_ID is not configured.' };
 
   const period = normalizePeriod(options);
+  // Warehouse-first: when every month of the range is stored locally, build the full view from
+  // local rows. No Cost Management request is made while serving the page.
+  const whReady = typeof warehouseIsReady === 'function' && warehouseIsReady(period);
+  if (whReady) {
+    options = { ...options, backgroundCostRefreshOnly: false, costReportOnly: false };
+    if (options.force) requestWarehouseRefresh();
+  } else if (typeof warehouseActive === 'function' && warehouseActive() && options.backgroundCostRefreshOnly && !options._backgroundRefresh) {
+    // Never fall back to an on-demand Cost Management query while the store is still filling.
+    const legacy = findCachedCostSnapshot(useCases, period);
+    if (legacy) {
+      return { ...legacy.data, stale: true, partial: true, costRefreshPending: true, retryAfterSeconds: 30,
+        warehouse: warehouseStatus(),
+        warnings: [...new Set([...(legacy.data.warnings || []), 'Showing a previously collected snapshot while the local 6-month cost store finishes loading.'])] };
+    }
+    return warehousePendingResponse(period);
+  }
   // Historical-only reuse: never change the working current-month collection path.
-  if (!options._backgroundRefresh && !options.force &&
+  if (!whReady && !options._backgroundRefresh && !options.force &&
       period.endDate < new Date(Date.now() - 86400000).toISOString().slice(0,10)) {
     const groups = uniqueResourceGroups(discoverResourceGroups(useCases, parseAppMap()));
     const candidates = [...lastSuccessful.values(), ...[...cache.values()].map(entry => entry.data)];
@@ -2013,10 +2191,13 @@ async function getCostIntelligence(useCases = [], options = {}) {
     };
   }
 
-  const key = cacheKey(period, resourceGroups);
+  const key = cacheKey(period, resourceGroups) + (whReady ? '|wh' : '');
   const cached = cache.get(key);
   const effectiveCacheTtl = effectiveCacheTtlMs(cached?.data);
-  if (!options._backgroundRefresh && hasUsableCostSnapshot(cached?.data)) {
+  // Warehouse results are rebuilt from local rows; reuse only while the store is unchanged.
+  if (whReady && cached?.data?.costAvailable && cached.data.warehouseVersion === whVersion &&
+      Date.now() - cached.at < CACHE_TTL_MS) return cached.data;
+  if (!whReady && !options._backgroundRefresh && hasUsableCostSnapshot(cached?.data)) {
     const snapshotAgeMs = Date.now() - Date.parse(cached.data.asOf);
     if (!options.force && !cached.data.stale && snapshotAgeMs < 15 * 1000) return cached.data;
     const snapshot = staleCostSnapshot(cached.data);
@@ -2024,14 +2205,16 @@ async function getCostIntelligence(useCases = [], options = {}) {
     scheduleBackgroundCostRefresh(key, useCases, options);
     return snapshot;
   }
-  if (!options._backgroundRefresh && cached?.data && !cached.data.stale && Date.now() - cached.at < effectiveCacheTtl) return cached.data;
+  if (!whReady && !options._backgroundRefresh && cached?.data && !cached.data.stale && Date.now() - cached.at < effectiveCacheTtl) return cached.data;
 
   try {
     const warnings = [];
     const costLoad = await loadCostRows(resourceGroups, period, allSubscriptionResourceGroups, options);
     costLoad.warnings = Array.isArray(costLoad.warnings) ? costLoad.warnings : [];
     const costAvailable = costSourceAvailable(costLoad);
-    if (costAvailable) {
+    if (costAvailable && costLoad.source === 'cost-warehouse') {
+      rememberMonthlyCostTrend(costLoad.monthlyCostTrend, resourceGroups, allSubscriptionResourceGroups);
+    } else if (costAvailable) {
       const trendLoad = await loadMonthlyCostTrend(resourceGroups, allSubscriptionResourceGroups);
       costLoad.monthlyCostTrend = trendLoad.monthlyCostTrend || null;
       costLoad.monthlyTrendAvailable = !!trendLoad.monthlyCostTrend?.ready;
@@ -2452,7 +2635,7 @@ async function getCostIntelligence(useCases = [], options = {}) {
         totalRequests: openAiUsage.reduce((s, u) => s + Number(u.requests || 0), 0),
         cacheMatchRatePct: (() => { const vals = openAiUsage.map(u => u.cacheMatchRatePct).filter(v => v != null); return vals.length ? roundPct(vals.reduce((s, v) => s + Number(v), 0) / vals.length) : null; })(),
       },
-      asOf, partial: !currentCoreComplete, stale: false,
+      asOf: costLoad.warehouseAsOf || asOf, partial: !currentCoreComplete, stale: false,
       sourceStatus: {
         cost: costAvailable ? 'live' : 'unavailable',
         daily: costLoad.monthlyTrendAvailable ? 'live' : (costAvailable ? 'deferred' : 'unavailable'),
@@ -2461,6 +2644,8 @@ async function getCostIntelligence(useCases = [], options = {}) {
         llmTelemetry: tokenDaily.length || deploymentRows.length ? 'live' : 'unavailable',
       },
       costQuerySource: costLoad.source, warnings: [...new Set(warnings)],
+      warehouseVersion: costLoad.warehouseVersion ?? null,
+      warehouse: costLoad.source === 'cost-warehouse' ? warehouseStatus() : undefined,
       throttled: !costAvailable && (!!costLoad.throttled || throttleRemainingMs() > 0),
       retryAfterSeconds: costLoad.retryAfterSeconds || (throttleRemainingMs() ? Math.ceil(throttleRemainingMs() / 1000) : 0),
       costDetailsPending: !!costLoad.costDetailsPending,
@@ -2533,4 +2718,4 @@ async function getCostIntelligence(useCases = [], options = {}) {
 async function getCostSummary(options = {}) { return getCostIntelligence([], options); }
 function clearCache() { cache.clear(); }
 
-module.exports = { getCostSummary, getCostIntelligence, withLatestMonthlyCostTrend, clearCache };
+module.exports = { getCostSummary, getCostIntelligence, withLatestMonthlyCostTrend, clearCache, startCostWarehouse, runWarehouseCycle, requestWarehouseRefresh, warehouseStatus };
