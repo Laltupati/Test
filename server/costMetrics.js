@@ -52,6 +52,7 @@ const INCLUDE_ALL_RESOURCE_GROUPS = String(process.env.AZURE_COST_INCLUDE_ALL_RE
 
 const cache = new Map();
 const lastSuccessful = new Map();
+const durableHistoricalKeys = new Set();
 const backgroundCostRefreshes = new Map();
 const backgroundCostResults = new Map();
 const monthlyCostTrendSnapshots = new Map();
@@ -129,6 +130,12 @@ historicalWorker.register(async job => {
 });
 
 function scheduleBackgroundCostRefresh(key, useCases, options) {
+  // Historical collection is exclusively owned by the serialized worker.
+  const end = options?.endDate;
+  if (end && end < new Date(Date.now() - 86400000).toISOString().slice(0, 10)) {
+    scheduleHistoricalCostCollection(useCases, normalizePeriod(options));
+    return;
+  }
   if (backgroundCostRefreshes.has(key)) return;
   backgroundCostResults.delete(key);
   const refresh = Promise.resolve()
@@ -216,6 +223,7 @@ function loadPersistentCostCache() {
       }
       if (!entry?.data || !hasUsableCostSnapshot(entry.data)) continue;
       lastSuccessful.set(key, entry.data);
+      durableHistoricalKeys.add(key);
       cache.set(key, { at: Number(entry.at || 0), data: entry.data });
     }
   } catch (err) {
@@ -236,6 +244,9 @@ function persistSuccessfulCostCache(key, data) {
     const tmp = `${COST_CACHE_FILE}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(entries)));
     fs.renameSync(tmp, COST_CACHE_FILE);
+    const verified = JSON.parse(fs.readFileSync(COST_CACHE_FILE, 'utf8'));
+    if (!hasUsableCostSnapshot(verified[key]?.data)) throw new Error('Cost cache readback validation failed');
+    durableHistoricalKeys.add(key);
     // Daily ledger is optional; failure must never invalidate exact-range persistence.
     if (data?.costAvailable && Array.isArray(data.dailyCost) && data.dailyCost.length) {
       try { dailyLedger.ingest(SUBSCRIPTION_ID, data); }
@@ -243,7 +254,10 @@ function persistSuccessfulCostCache(key, data) {
     }
   } catch (err) {
     console.warn('[cost] Unable to persist cost cache:', err.message);
+    durableHistoricalKeys.delete(key);
+    return false;
   }
+  return true;
 }
 
 function loadPersistentThrottleState() {
@@ -1852,13 +1866,32 @@ async function getCostIntelligence(useCases = [], options = {}) {
   if (!SUBSCRIPTION_ID) return { configured: false, reason: 'AZURE_SUBSCRIPTION_ID is not configured.' };
 
   const period = normalizePeriod(options);
-  // Historical-only reuse: never change the working current-month collection path.
-  if (!options._backgroundRefresh && !options.force &&
-      period.endDate < new Date(Date.now() - 86400000).toISOString().slice(0,10)) {
+  const historical = period.endDate < new Date(Date.now() - 86400000).toISOString().slice(0,10);
+  if (historical && !options._backgroundRefresh) {
     const groups = uniqueResourceGroups(discoverResourceGroups(useCases, parseAppMap()));
+    const exact = findCachedCostSnapshot(useCases, period);
+    if (exact) return {...exact.data, costRefreshPending:false, collectionStatus:'complete'};
+    const ledger = dailyLedger.get(SUBSCRIPTION_ID, period, groups, INCLUDE_ALL_RESOURCE_GROUPS);
     const candidates = [...lastSuccessful.values(), ...[...cache.values()].map(entry => entry.data)];
-    const reused = historicalRange.derive(candidates, period, groups, INCLUDE_ALL_RESOURCE_GROUPS);
-    if (reused) return reused;
+    const reused = ledger ? {
+      configured:true, costAvailable:true, costQuerySource:'validated-daily-ledger',
+      period:{startDate:period.startDate,endDate:period.endDate,days:period.days,label:period.label},
+      ...ledger, resourceGroups:groups, allSubscriptionResourceGroups:INCLUDE_ALL_RESOURCE_GROUPS,
+      resourceAttributedCost:null, byService:[], byRegion:[], byResourceGroup:[], resources:[],
+      stale:false,partial:true,costRefreshPending:false,collectionStatus:'complete',
+      sourceStatus:{cost:'cached',daily:'cached',distributions:'deferred'},
+      warnings:['Verified daily costs reused from persistent ledger. Resource breakdown unavailable for this range.']
+    } : historicalRange.derive(candidates,period,groups,INCLUDE_ALL_RESOURCE_GROUPS);
+    if (reused) return {...reused,costRefreshPending:false,collectionStatus:'complete'};
+    scheduleHistoricalCostCollection(useCases,period);
+    const remaining = throttleRemainingMs();
+    return {
+      configured:true, period:{startDate:period.startDate,endDate:period.endDate,days:period.days,label:period.label},
+      costAvailable:false,collectionStatus:remaining?'throttled':'pending',costRefreshPending:true,
+      costDetailsPending:false,throttled:remaining>0,retryAfterSeconds:remaining?Math.ceil(remaining/1000):60,
+      totalCost:null,currency:'USD',sourceStatus:{cost:'unavailable',daily:'unavailable',distributions:'unavailable'},
+      warnings:[remaining?'Historical collection queued during subscription-wide cooldown.':'Historical collection queued; date selection did not execute an Azure query.']
+    };
   }
   if (options.backgroundCostRefreshOnly && !options._backgroundRefresh) {
     const saved = findCachedCostSnapshot(useCases, period);
