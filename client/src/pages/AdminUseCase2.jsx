@@ -11,6 +11,7 @@ import AlertsIncidents from './admin/tabs/AlertsIncidents';
 import Configuration from './admin/tabs/Configuration';
 import Deployment from './admin/tabs/Deployment';
 import '../assets/css/admin-dashboard.css';
+import '../assets/css/health-monitoring-theme.css';
 
 const POLL_MS = 20000;
 const MAX_COST_SNAPSHOT_AGE_MS = 20 * 60 * 1000;

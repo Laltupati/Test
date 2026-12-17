@@ -331,6 +331,11 @@ export default function HealthMonitoring({ apps, summary, checkOne, checkingId, 
       .some((value) => String(value).toLowerCase().includes(q));
   });
 
+  const kpiActive = summary?.active ?? apps.filter((a) => a.status === 'active').length;
+  const kpiUnavailable = summary?.inactive ?? apps.filter((a) => a.status === 'inactive').length;
+  const kpiStopped = summary?.stopped ?? apps.filter((a) => a.status === 'stopped').length;
+  const kpiAvailability = apps.length ? Math.round((apps.filter((a) => a.status === 'active').length / apps.length) * 100) : 0;
+
   return (
     <div className="ad-health-page">
       <div className="ad-page-header ad-health-page-header">
@@ -369,9 +374,10 @@ export default function HealthMonitoring({ apps, summary, checkOne, checkingId, 
       </div>
 
       <div className="ad-kpi-row ad-health-kpi-row ad-health-kpi-row-compact">
-        <div className="ad-kpi-card ad-health-kpi-healthy"><div className="ad-kpi-label">Available</div><div className="ad-kpi-value g">{summary?.active ?? apps.filter((a) => a.status === 'active').length}</div><div className="ad-kpi-sub">Reachable · no active errors</div></div>
-        <div className="ad-kpi-card ad-health-kpi-unavailable"><div className="ad-kpi-label">Unavailable</div><div className="ad-kpi-value ad-kpi-red">{summary?.inactive ?? apps.filter((a) => a.status === 'inactive').length}</div><div className="ad-kpi-sub">Unreachable or functionality failure</div></div>
-        <div className="ad-kpi-card ad-health-kpi-stopped"><div className="ad-kpi-label">Stopped / Down</div><div className="ad-kpi-value ad-kpi-stopped-value">{summary?.stopped ?? apps.filter((a) => a.status === 'stopped').length}</div><div className="ad-kpi-sub">App Service stopped in Azure</div></div>
+        <div className={`ad-kpi-card ad-health-kpi-healthy${kpiActive === 0 ? ' is-zero' : ''}`}><div className="ad-kpi-label">Available</div><div className="ad-kpi-value g">{kpiActive}</div><div className="ad-kpi-sub">Reachable · no active errors</div></div>
+        <div className={`ad-kpi-card ad-health-kpi-unavailable${kpiUnavailable === 0 ? ' is-zero' : ''}`}><div className="ad-kpi-label">Unavailable</div><div className="ad-kpi-value ad-kpi-red">{kpiUnavailable}</div><div className="ad-kpi-sub">Unreachable or functionality failure</div></div>
+        <div className={`ad-kpi-card ad-health-kpi-stopped${kpiStopped === 0 ? ' is-zero' : ''}`}><div className="ad-kpi-label">Stopped / Down</div><div className="ad-kpi-value ad-kpi-stopped-value">{kpiStopped}</div><div className="ad-kpi-sub">App Service stopped in Azure</div></div>
+        <div className="ad-kpi-card ad-health-kpi-availability"><div className="ad-kpi-label">Availability</div><div className="ad-kpi-value">{kpiAvailability}%</div><div className="ad-kpi-meter" role="img" aria-label={`${kpiAvailability}% of monitored applications are available`}><span style={{ width: `${kpiAvailability}%` }} /></div><div className="ad-kpi-sub">{kpiActive} of {apps.length} applications healthy</div></div>
       </div>
 
       <div className="ad-health-workspace">
@@ -426,7 +432,7 @@ export default function HealthMonitoring({ apps, summary, checkOne, checkingId, 
                     </div>
                   </div>
                   <div className="ad-health-status-cell">
-                    <span className={badge.cls} title={badge.sub} style={app.status === 'stopped' || app.status === 'inactive' ? { color: '#B10D12', fontWeight: 400 } : undefined}>● {badge.label}</span>
+                    <span className={badge.cls} title={badge.sub}>● {badge.label}</span>
                   </div>
                   <div className="ad-health-response">
                     <strong>{app.latencyMs != null ? `${app.latencyMs} ms` : '—'}</strong>
