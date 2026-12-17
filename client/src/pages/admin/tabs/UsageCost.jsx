@@ -30,7 +30,7 @@ const addUtcDays = (date, days) => {
 const isWithinCostRangeLimit = (start, end) => {
   const from = Date.parse(`${start}T00:00:00Z`);
   const to = Date.parse(`${end}T00:00:00Z`);
-  return Number.isFinite(from) && Number.isFinite(to) && to >= from && Math.floor((to - from) / 86400000) + 1 <= 366;
+  return Number.isFinite(from) && Number.isFinite(to) && to >= from && start >= new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth() - 5, 1)).toISOString().slice(0,10) && end <= isoToday();
 };
 const fmtDate = (raw) => {
   const s = String(raw || '');
@@ -222,9 +222,9 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
       reloadCost?.({ startDate, endDate, force: true, includeLlmBilling: true });
     }
   };
-  const earliestStartDate = endDate ? addUtcDays(endDate, -365) : undefined;
+  const earliestStartDate = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth() - 5, 1)).toISOString().slice(0,10);
   const latestEndDate = startDate
-    ? [addUtcDays(isoToday(), -1), addUtcDays(startDate, 365)].sort()[0]
+    ? [addUtcDays(isoToday(), -1), isoToday()].sort()[0]
     : addUtcDays(isoToday(), -1);
   const validDateRange = isWithinCostRangeLimit(startDate, endDate);
 
@@ -445,8 +445,8 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
     <div className="uc2-toolbar">
       <div><div className="uc2-eyebrow">AZURE FINOPS + GENAI OBSERVABILITY</div><h1>Usage & Cost</h1><p>Azure ActualCost data and Azure OpenAI token telemetry. No end-user data is collected.</p></div>
       <div className="uc2-controls">
-        <label title="Select up to 12 months of Azure cost data">From<input type="date" value={startDate} min={earliestStartDate} max={endDate || isoToday()} onChange={e=>setStartDate(e.target.value)} /></label>
-        <label title="Select up to 12 months of Azure cost data">To<input type="date" value={endDate} min={startDate} max={latestEndDate} onChange={e=>setEndDate(e.target.value)} /></label>
+        <label title="Select dates within the latest six calendar months">From<input type="date" value={startDate} min={earliestStartDate} max={endDate || isoToday()} onChange={e=>setStartDate(e.target.value)} /></label>
+        <label title="Select dates within the latest six calendar months">To<input type="date" value={endDate} min={startDate} max={latestEndDate} onChange={e=>setEndDate(e.target.value)} /></label>
         <button className="uc2-primary" onClick={apply} disabled={costLoading || !validDateRange}>{costLoading?'Loading…':'Apply'}</button>
         <select className="uc2-export" defaultValue="" onChange={e=>{if(e.target.value) exportData(e.target.value); e.target.value='';}}><option value="" disabled>Export ▾</option><option value="resource" disabled={!costDataAvailable}>Resource cost CSV</option><option value="llm">LLM token CSV</option><option value="llm-cost" disabled={!costDataAvailable}>LLM cost CSV</option><option value="llm-template" disabled={!costDataAvailable}>LLM token cost template CSV</option><option value="json">Full snapshot JSON</option></select>
         <button className="uc2-secondary" onClick={()=>refresh(true)} disabled={costLoading}>↻ Refresh</button>

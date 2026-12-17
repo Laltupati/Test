@@ -52,7 +52,6 @@ const INCLUDE_ALL_RESOURCE_GROUPS = String(process.env.AZURE_COST_INCLUDE_ALL_RE
 
 const cache = new Map();
 const lastSuccessful = new Map();
-const durableHistoricalKeys = new Set();
 const backgroundCostRefreshes = new Map();
 const backgroundCostResults = new Map();
 const monthlyCostTrendSnapshots = new Map();
@@ -121,6 +120,32 @@ historicalWorker.register(async job => {
   const saved = findCachedCostSnapshot(useCases,period);
   if (saved && !saved.data.costDetailsPending && !saved.data.costRefreshPending) return {complete:true};
   const result = await getCostIntelligence(useCases,{startDate:period.startDate,endDate:period.endDate,force:true,_backgroundRefresh:true,includeLlmBilling:false});
+  // Daily enrichment is serialized inside the historical worker. It is optional:
+  // never discard a valid compact ActualCost snapshot if Azure throttles this query.
+  if (hasUsableCostSnapshot(result) && !result.costDetailsPending &&
+      !dailyLedger.get(SUBSCRIPTION_ID, period, result.resourceGroups, result.allSubscriptionResourceGroups)) {
+    try {
+      if (throttleRemainingMs() === 0) {
+        const rows = await querySubscriptionDailySnapshot(result.resourceGroups || [], period, !!result.allSubscriptionResourceGroups);
+        const dates = dailyLedger.dateList(period.startDate, period.endDate);
+        const amounts = new Map();
+        for (const row of rows) {
+          if (!dates.includes(row.date) || !Number.isFinite(Number(row.amount)) ||
+              (row.currency || result.currency || 'USD') !== (result.currency || 'USD')) throw new Error('Invalid daily ActualCost row');
+          amounts.set(row.date, (amounts.get(row.date) || 0) + Number(row.amount));
+        }
+        // Azure may omit genuinely zero-charge days. Only accept them when
+        // the full daily sum reconciles to the independently validated total.
+        const dailyCost = dates.map(date => ({date, amount: Math.round((amounts.get(date) || 0)*100)/100, currency:result.currency || 'USD'}));
+        const dailyTotal = dailyCost.reduce((sum,row) => sum + row.amount,0);
+        if (Math.abs(dailyTotal - Number(result.totalCost)) <= 0.02) {
+          const ok = dailyLedger.ingest(SUBSCRIPTION_ID, {...result, dailyCost});
+          if (!ok) console.warn('[cost-ledger] Daily reconciliation passed but persistence failed');
+        } else console.warn('[cost-ledger] Daily totals did not reconcile; leaving exact snapshot intact');
+      }
+    } catch (err) { console.warn('[cost-ledger] Daily enrichment deferred:',err.message); }
+  }
+
   if (hasUsableCostSnapshot(result) && !result.costDetailsPending) {
     const persisted = findCachedCostSnapshot(useCases, period);
     if (persisted && !persisted.data.costDetailsPending) return {complete:true};
@@ -130,12 +155,6 @@ historicalWorker.register(async job => {
 });
 
 function scheduleBackgroundCostRefresh(key, useCases, options) {
-  // Historical collection is exclusively owned by the serialized worker.
-  const end = options?.endDate;
-  if (end && end < new Date(Date.now() - 86400000).toISOString().slice(0, 10)) {
-    scheduleHistoricalCostCollection(useCases, normalizePeriod(options));
-    return;
-  }
   if (backgroundCostRefreshes.has(key)) return;
   backgroundCostResults.delete(key);
   const refresh = Promise.resolve()
@@ -223,7 +242,6 @@ function loadPersistentCostCache() {
       }
       if (!entry?.data || !hasUsableCostSnapshot(entry.data)) continue;
       lastSuccessful.set(key, entry.data);
-      durableHistoricalKeys.add(key);
       cache.set(key, { at: Number(entry.at || 0), data: entry.data });
     }
   } catch (err) {
@@ -244,9 +262,6 @@ function persistSuccessfulCostCache(key, data) {
     const tmp = `${COST_CACHE_FILE}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(entries)));
     fs.renameSync(tmp, COST_CACHE_FILE);
-    const verified = JSON.parse(fs.readFileSync(COST_CACHE_FILE, 'utf8'));
-    if (!hasUsableCostSnapshot(verified[key]?.data)) throw new Error('Cost cache readback validation failed');
-    durableHistoricalKeys.add(key);
     // Daily ledger is optional; failure must never invalidate exact-range persistence.
     if (data?.costAvailable && Array.isArray(data.dailyCost) && data.dailyCost.length) {
       try { dailyLedger.ingest(SUBSCRIPTION_ID, data); }
@@ -254,10 +269,7 @@ function persistSuccessfulCostCache(key, data) {
     }
   } catch (err) {
     console.warn('[cost] Unable to persist cost cache:', err.message);
-    durableHistoricalKeys.delete(key);
-    return false;
   }
-  return true;
 }
 
 function loadPersistentThrottleState() {
@@ -723,6 +735,10 @@ function normalizePeriod(options = {}) {
   const endInclusive = new Date(`${endDate}T00:00:00.000Z`);
   if (Number.isNaN(start.getTime()) || Number.isNaN(endInclusive.getTime())) throw new Error('Invalid cost date range. Use YYYY-MM-DD.');
   if (endInclusive < start) throw new Error('Cost date range end date must be on or after the start date.');
+  const sixMonthWindow = defaultMonthlyCostTrendPeriod();
+  if (startDate < sixMonthWindow.startDate || endDate > sixMonthWindow.endDate)
+    throw new Error(`Cost range must be within ${sixMonthWindow.startDate} to ${sixMonthWindow.endDate}.`);
+
   const days = Math.floor((endInclusive - start) / 86400000) + 1;
   if (days > 366) throw new Error('Cost date range cannot exceed 366 days.');
   const endExclusive = new Date(endInclusive.getTime() + 86400000);
@@ -1866,32 +1882,20 @@ async function getCostIntelligence(useCases = [], options = {}) {
   if (!SUBSCRIPTION_ID) return { configured: false, reason: 'AZURE_SUBSCRIPTION_ID is not configured.' };
 
   const period = normalizePeriod(options);
-  const historical = period.endDate < new Date(Date.now() - 86400000).toISOString().slice(0,10);
-  if (historical && !options._backgroundRefresh) {
+  // Historical-only reuse: never change the working current-month collection path.
+  if (!options._backgroundRefresh && !options.force &&
+      period.endDate < new Date(Date.now() - 86400000).toISOString().slice(0,10)) {
     const groups = uniqueResourceGroups(discoverResourceGroups(useCases, parseAppMap()));
-    const exact = findCachedCostSnapshot(useCases, period);
-    if (exact) return {...exact.data, costRefreshPending:false, collectionStatus:'complete'};
-    const ledger = dailyLedger.get(SUBSCRIPTION_ID, period, groups, INCLUDE_ALL_RESOURCE_GROUPS);
     const candidates = [...lastSuccessful.values(), ...[...cache.values()].map(entry => entry.data)];
-    const reused = ledger ? {
-      configured:true, costAvailable:true, costQuerySource:'validated-daily-ledger',
-      period:{startDate:period.startDate,endDate:period.endDate,days:period.days,label:period.label},
-      ...ledger, resourceGroups:groups, allSubscriptionResourceGroups:INCLUDE_ALL_RESOURCE_GROUPS,
-      resourceAttributedCost:null, byService:[], byRegion:[], byResourceGroup:[], resources:[],
-      stale:false,partial:true,costRefreshPending:false,collectionStatus:'complete',
+    const ledger = dailyLedger.get(SUBSCRIPTION_ID, period, groups, INCLUDE_ALL_RESOURCE_GROUPS);
+    if (ledger) return {configured:true,costAvailable:true,costQuerySource:'verified-daily-ledger',period,
+      ...ledger,resourceGroups:groups,allSubscriptionResourceGroups:INCLUDE_ALL_RESOURCE_GROUPS,
+      resourceCount:null,resourceAttributedCost:null,byService:[],byRegion:[],byResourceGroup:[],resources:[],
+      stale:false,partial:true,costRefreshPending:false,
       sourceStatus:{cost:'cached',daily:'cached',distributions:'deferred'},
-      warnings:['Verified daily costs reused from persistent ledger. Resource breakdown unavailable for this range.']
-    } : historicalRange.derive(candidates,period,groups,INCLUDE_ALL_RESOURCE_GROUPS);
-    if (reused) return {...reused,costRefreshPending:false,collectionStatus:'complete'};
-    scheduleHistoricalCostCollection(useCases,period);
-    const remaining = throttleRemainingMs();
-    return {
-      configured:true, period:{startDate:period.startDate,endDate:period.endDate,days:period.days,label:period.label},
-      costAvailable:false,collectionStatus:remaining?'throttled':'pending',costRefreshPending:true,
-      costDetailsPending:false,throttled:remaining>0,retryAfterSeconds:remaining?Math.ceil(remaining/1000):60,
-      totalCost:null,currency:'USD',sourceStatus:{cost:'unavailable',daily:'unavailable',distributions:'unavailable'},
-      warnings:[remaining?'Historical collection queued during subscription-wide cooldown.':'Historical collection queued; date selection did not execute an Azure query.']
-    };
+      warnings:['Validated daily ActualCost reused from persistent ledger; resource attribution is unavailable for this derived range.']};
+    const reused = historicalRange.derive(candidates, period, groups, INCLUDE_ALL_RESOURCE_GROUPS);
+    if (reused) return reused;
   }
   if (options.backgroundCostRefreshOnly && !options._backgroundRefresh) {
     const saved = findCachedCostSnapshot(useCases, period);
