@@ -48,7 +48,9 @@ const WH_PREVIOUS_REFRESH_MS = Math.max(60 * 60000, Number(process.env.AZURE_COS
 const WH_OLDER_REFRESH_MS = Math.max(6 * 60 * 60000, Number(process.env.AZURE_COST_WAREHOUSE_OLDER_REFRESH_MS || 7 * 24 * 60 * 60000));
 const WH_REPORT_TIMEOUT_MS = Math.max(60000, Number(process.env.AZURE_COST_WAREHOUSE_REPORT_TIMEOUT_MS || 12 * 60000));
 const WH_MANUAL_REFRESH_MIN_GAP_MS = 5 * 60000;
-const WH_MONTH_GAP_MS = Math.max(0, Number(process.env.AZURE_COST_WAREHOUSE_MONTH_GAP_MS ?? 3000));
+const WH_MONTH_GAP_MS = Math.max(0, Number(process.env.AZURE_COST_WAREHOUSE_MONTH_GAP_MS ?? 15000));
+const WH_THROTTLE_BASE_MS = Math.max(0, Number(process.env.AZURE_COST_WAREHOUSE_THROTTLE_BASE_MS ?? 4000));
+const WH_MAX_THROTTLE_RETRIES = Math.max(0, Number(process.env.AZURE_COST_WAREHOUSE_MAX_THROTTLE_RETRIES ?? 6));
 const COST_API_VERSION = process.env.AZURE_COST_API_VERSION || '2025-03-01';
 const COST_CACHE_FILE = process.env.AZURE_COST_CACHE_FILE || '/home/data/genai-playground-cost-cache.json';
 const COST_THROTTLE_FILE = process.env.AZURE_COST_THROTTLE_FILE || '/home/data/genai-playground-cost-throttle.json';
@@ -623,6 +625,18 @@ function scheduleCostDetailsPoll(key, job, response) {
   return { pending: true, retryAfterSeconds: Math.ceil(retryMs / 1000) };
 }
 
+function costDetailsHttpError(prefix, res, txt) {
+  const err = new Error(`${prefix}: HTTP ${res.status} ${String(txt || '').slice(0, 240)}`);
+  err.status = res.status;
+  if (res.status === 429) {
+    const header = Number(res.headers?.get?.('retry-after'));
+    const body = Number(String(txt || '').match(/retry after (\d+)\s*second/i)?.[1]);
+    const seconds = Number.isFinite(header) && header > 0 ? header : (Number.isFinite(body) && body > 0 ? body : 0);
+    err.retryAfterMs = Math.min(seconds * 1000, 10 * 60000);
+  }
+  return err;
+}
+
 async function tryCostDetailsReportMonth(resourceGroups, period, allSubscriptionResourceGroups = false) {
   // Generate Cost Details is the dashboard's report source. The UI serves a
   // recent completed snapshot immediately while this operation refreshes in the background.
@@ -663,7 +677,7 @@ async function tryCostDetailsReportMonth(resourceGroups, period, allSubscription
       if (res.status === 202) return scheduleCostDetailsPoll(key, job, res);
       if (!res.ok) {
         const txt = await res.text().catch(() => '');
-        throw new Error(`Azure Cost Details polling failed: HTTP ${res.status} ${txt.slice(0, 240)}`);
+        throw costDetailsHttpError('Azure Cost Details polling failed', res, txt);
       }
       if (res.status === 204) return scheduleCostDetailsPoll(key, job, res);
       const json = await res.json();
@@ -687,7 +701,7 @@ async function tryCostDetailsReportMonth(resourceGroups, period, allSubscription
   }
   if (!res.ok) {
     const txt = await res.text().catch(() => '');
-    throw new Error(`Azure Cost Details request failed: HTTP ${res.status} ${txt.slice(0, 240)}`);
+    throw costDetailsHttpError('Azure Cost Details request failed', res, txt);
   }
   const json = await res.json();
   const completed = await handleResult(json);
@@ -731,6 +745,8 @@ let whBackoffUntil = 0;
 let whLastError = null;
 let whVersion = 0;
 let whLastManualAt = 0;
+let whFailStreak = 0;
+let whRetryTimer = null;
 let whForceCurrentMonth = false;
 
 function warehouseIsReady(period) { return WAREHOUSE_ENABLED && costWarehouse.missingMonths(period).length === 0; }
@@ -770,11 +786,23 @@ async function warehouseFetchMonth(month) {
   if (segment.endDate > today) segment.endDate = today;
 
   let primaryError = null;
+  let throttleHits = 0;
   const deadline = Date.now() + WH_REPORT_TIMEOUT_MS;
   while (Date.now() < deadline) {
     let report;
     try { report = await tryCostDetailsReportMonth([], segment, true); }
-    catch (err) { primaryError = err; break; }
+    catch (err) {
+      // Azure throttles with "retry after N second(s)". Honour it and try again here instead
+      // of abandoning the month; only give up after repeated throttling.
+      if (Number(err?.status) === 429 && throttleHits < WH_MAX_THROTTLE_RETRIES) {
+        const wait = Math.min(120000, Math.max(Number(err.retryAfterMs) || 0, WH_THROTTLE_BASE_MS * 2 ** throttleHits)) + Math.floor(Math.random() * 1500);
+        throttleHits += 1;
+        console.warn('[cost-warehouse] 429 for', month, '- waiting', Math.ceil(wait / 1000), 's (retry', throttleHits + '/' + WH_MAX_THROTTLE_RETRIES + ')');
+        await sleep(wait);
+        continue;
+      }
+      primaryError = err; break;
+    }
     if (report?.costAvailable) return { rows: report.detailRows || [], source: 'cost-details-report' };
     if (report?.pending) {
       await sleep(Math.min(60000, Math.max(5000, Number(report.retryAfterSeconds || 15) * 1000)));
@@ -807,12 +835,20 @@ async function runWarehouseCycle(reason = 'scheduled') {
         costWarehouse.putMonth(month, rows, source);
         whVersion += 1;
         whLastError = null;
+        whFailStreak = 0;
         console.info('[cost-warehouse] stored', month, rows.length, 'rows via', source);
       } catch (err) {
         whLastError = cleanAzureError(err);
         const throttled = isCostThrottleError(err) || /\b429\b/.test(String(err?.message));
-        whBackoffUntil = Date.now() + (throttled ? Math.max(15 * 60000, Number(err?.retryAfterMs) || 0) : 5 * 60000);
-        console.warn('[cost-warehouse] sync of', month, 'failed; retrying in', Math.ceil((whBackoffUntil - Date.now()) / 60000), 'min:', whLastError);
+        // Escalate 1, 2, 4, 8, 15 min. A short Retry-After from Azure must not cost 15 minutes.
+        whFailStreak += 1;
+        const base = Math.min(15 * 60000, 60000 * 2 ** Math.min(whFailStreak - 1, 4));
+        const delay = throttled ? Math.max(base, Number(err?.retryAfterMs) || 0) : Math.max(base, 2 * 60000);
+        whBackoffUntil = Date.now() + delay;
+        console.warn('[cost-warehouse] sync of', month, 'failed; retrying in', Math.ceil(delay / 1000), 's:', whLastError);
+        clearTimeout(whRetryTimer);
+        whRetryTimer = setTimeout(() => runWarehouseCycle('retry').catch(() => {}), delay + 1000);
+        whRetryTimer.unref?.();
         return; // keep serving what is already stored
       }
       await sleep(WH_MONTH_GAP_MS);
@@ -835,7 +871,7 @@ function startCostWarehouse() {
   whStarted = true;
   const kick = reason => runWarehouseCycle(reason).catch(err => console.warn('[cost-warehouse] cycle failed:', err.message));
   setTimeout(() => kick('startup'), 5000).unref?.();
-  setInterval(() => kick('scheduled'), 10 * 60000).unref?.();
+  setInterval(() => kick('scheduled'), 5 * 60000).unref?.();
   console.info('[cost-warehouse] started; window =', warehouseWindowMonths().join(', '));
   return true;
 }

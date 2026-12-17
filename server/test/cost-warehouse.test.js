@@ -9,6 +9,7 @@ const Module = require('node:module');
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cost-wh-'));
 process.env.AZURE_SUBSCRIPTION_ID = 'sub-test';
 process.env.AZURE_COST_WAREHOUSE_MONTH_GAP_MS = '0';
+process.env.AZURE_COST_WAREHOUSE_THROTTLE_BASE_MS = '10';
 process.env.AZURE_COST_WAREHOUSE_FILE = path.join(tmp, 'wh.json.gz');
 process.env.AZURE_COST_CACHE_FILE = path.join(tmp, 'cache.json');
 process.env.AZURE_COST_THROTTLE_FILE = path.join(tmp, 'throttle.json');
@@ -140,4 +141,23 @@ test('background sync fills all six months from Cost Details reports, then any r
   posts.length = 0;
   await costMetrics.runWarehouseCycle('test');
   assert.equal(posts.length, 0);
+});
+
+test('a 429 "retry after 1 second" from Cost Details is retried in place and the month still loads', async () => {
+  warehouse._reset();
+  const months = windowMonths();
+  let hits = 0;
+  global.fetch = async (url, opts = {}) => {
+    const u = String(url);
+    const res = (status, body, text) => ({ ok: status < 300, status, headers: { get: k => (k === 'retry-after' ? '1' : null) }, json: async () => body, text: async () => text ?? '' });
+    if (/generateCostDetailsReport/.test(u)) {
+      hits += 1;
+      if (hits % 2 === 1) return res(429, null, '{"error":{"code":"429","message":"Too many requests. Please retry after 1 second(s)"}}');
+      return res(200, { status: 'Completed', manifest: { blobs: [{ blobLink: 'https://blob.test/x' }] } });
+    }
+    if (u.startsWith('https://blob.test/')) return res(200, null, 'Date,ResourceGroup,ResourceId,ServiceName,MeterName,CostInBillingCurrency,BillingCurrency\n' + `${months[5]}-01,rg-app,/subscriptions/s/resourceGroups/rg-app/providers/Microsoft.Web/sites/a,App Service,P1,4,USD`);
+    return res(200, { value: [] });
+  };
+  await costMetrics.runWarehouseCycle('test');
+  assert.equal(warehouse.missingMonths({ startDate: `${months[0]}-01`, endDate: iso(new Date()) }).length, 0, 'all months stored despite alternating 429s');
 });

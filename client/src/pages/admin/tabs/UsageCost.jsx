@@ -257,8 +257,10 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
   };
 
   const costDataAvailable = !!cost && cost.costAvailable !== false;
-  const costThrottled = !!viewCost.throttled
-    || (viewCost.warnings || []).some(warning => /throttl|429|deferred/i.test(String(warning)));
+  // Local cost store still loading its first months: not a throttle from the user's point of view.
+  const buildingStore = !!viewCost.warehouse && !costDataAvailable;
+  const costThrottled = !buildingStore && (!!viewCost.throttled
+    || (viewCost.warnings || []).some(warning => /throttl|429|deferred/i.test(String(warning))));
   const captureTimestamp = viewCost.asOf ? Date.parse(viewCost.asOf) : NaN;
   const capturedAt = Number.isFinite(captureTimestamp) ? new Date(captureTimestamp).toLocaleString() : null;
   const snapshotAgeMinutes = Number.isFinite(captureTimestamp) ? Math.max(0, Math.floor((Date.now() - captureTimestamp) / 60000)) : null;
@@ -266,6 +268,8 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
   const costSourceLabel = viewCost.costQuerySource === 'cost-details-report' ? 'AZURE COST REPORT' : 'AZURE COST MANAGEMENT';
   const captureStatus = waitingForInitialData
     ? 'WAITING FOR AZURE DATA'
+    : buildingStore
+      ? `PREPARING LOCAL COST STORE · ${viewCost.warehouse.monthsReady} OF ${viewCost.warehouse.monthsTotal} MONTHS`
     : !costDataAvailable
       ? costThrottled ? 'AZURE COST QUERY THROTTLED' : 'AWAITING VALID COST DATA'
       : `${costSourceLabel} · COLLECTED ${snapshotAge || 'just now'}`;
@@ -471,7 +475,9 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
       const throttled = costThrottled;
       const delayedSources = ['daily', 'distributions', 'llmBilling', 'llmTelemetry']
         .filter(source => viewCost.sourceStatus?.[source] && viewCost.sourceStatus[source] !== 'live');
-      const primary = waitingForInitialData
+      const primary = buildingStore
+        ? (warnings[0] || 'Preparing the local 6-month Azure cost store.')
+        : waitingForInitialData
         ? 'Loading the saved Azure Cost Management snapshot. Azure refreshes run in the background; only snapshots collected within the last 20 minutes are shown.'
         : viewCost.costDetailsPending
         ? `Azure Cost Details report is still processing; it will be checked again in about ${retryDelayLabel(viewCost.retryAfterSeconds)}. ${costDataAvailable ? `Showing the report collected at ${capturedAt || 'an unknown time'} (${snapshotAge}).` : 'No validated Azure cost report is available yet.'}`
@@ -491,7 +497,7 @@ export default function UsageCost({ cost, costLoading = false, costError = null,
             : `Azure did not return a valid cost snapshot. The dashboard will retry in about ${retryDelayLabel(viewCost.retryAfterSeconds)}; no placeholder cost is shown. ${costError || warnings[0] || viewCost.error || viewCost.reason || ''}`
           : (costError || warnings[0] || 'Some Azure data is temporarily unavailable.'));
       const nonThrottleWarnings = warnings.filter(w => !/throttl|429|deferred/i.test(String(w)));
-      return <div className={`uc2-warning ${throttled?'uc2-warning-compact':''}`}><b>{waitingForInitialData?'Loading Azure data:':throttled?'Azure cost data status:':'Data quality notice:'}</b> {primary}{nonThrottleWarnings.length>0 && <details><summary>Other details</summary><ul>{nonThrottleWarnings.slice(0,6).map((w,i)=><li key={i}>{w}</li>)}</ul></details>}</div>;
+      return <div className={`uc2-warning ${throttled?'uc2-warning-compact':''}`}><b>{buildingStore?'Preparing cost data:':waitingForInitialData?'Loading Azure data:':throttled?'Azure cost data status:':'Data quality notice:'}</b> {primary}{nonThrottleWarnings.length>0 && <details><summary>Other details</summary><ul>{nonThrottleWarnings.slice(0,6).map((w,i)=><li key={i}>{w}</li>)}</ul></details>}</div>;
     })()}
 
     <div className="uc2-tabs"><button className={dashboard==='resource'?'active':''} onClick={()=>selectDashboard('resource')}>Resource Cost Dashboard</button><button className={dashboard==='llm'?'active':''} onClick={()=>selectDashboard('llm')}>LLM Token & Cost Dashboard</button></div>
