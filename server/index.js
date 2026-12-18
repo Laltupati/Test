@@ -210,6 +210,7 @@ function analyzeDeploymentZip(zipPath) {
   const djangoApp = /django|manage\.py|wsgi\.py/.test(lower);
   const streamlitApp = /streamlit|st\.(title|header|write|set_page_config)/.test(lower);
   const gradioApp = /gradio|gr\.(interface|blocks)/.test(lower);
+  const chainlitApp = /chainlit|@cl\.on_(message|chat_start)/.test(lower);
   const dashApp = /from\s+dash\s+import|dash\.dash|dash\s*\(/.test(lower);
   if (react) addEvidence('runtime', 'React usage detected in source/dependencies.');
   if (fastapi) addEvidence('runtime', 'FastAPI/Uvicorn/Gunicorn pattern detected.');
@@ -497,6 +498,19 @@ function analyzeDeploymentZip(zipPath) {
       startupCommand = `python ${startupEntryPoint}`;
       startupConfidence = 'medium';
       startupEvidence = `${candidate[0]} contains a Gradio application.`;
+    }
+  }
+
+  // Chainlit apps are started with the chainlit CLI, not gunicorn/uvicorn, so resolve them before the generic ASGI rules.
+  if (!startupCommand && chainlitApp) {
+    const chainlitSources = Object.entries(textByFile).filter(([name]) => name.toLowerCase().endsWith('.py'));
+    const candidate = chainlitSources.find(([, text]) => /@cl\.on_(message|chat_start)|chainlit\.on_(message|chat_start)/.test(text))
+      || chainlitSources.find(([, text]) => /^\s*(import\s+chainlit|from\s+chainlit\s+import)/m.test(text));
+    if (candidate) {
+      startupEntryPoint = relativeZipPath(candidate[0]);
+      startupCommand = `chainlit run ${startupEntryPoint} --host 0.0.0.0 --port 8000 --headless`;
+      startupConfidence = /@cl\.on_|chainlit\.on_/.test(candidate[1]) ? 'high' : 'medium';
+      startupEvidence = `${candidate[0]} contains a Chainlit application.`;
     }
   }
 
@@ -1187,7 +1201,6 @@ app.get('/api/admin/cost', requireEntraAuth, async (req, res) => {
   }
 });
 adminHealth.startMonitoring(useCases);
-// Collect the last 6 months of Azure cost in the background so any dashboard date range is served locally (no on-demand Cost Management calls).
 costMetrics.startCostWarehouse();
 
 const clientBuildPath = path.join(__dirname, '../client/dist');
