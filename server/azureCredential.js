@@ -1,7 +1,7 @@
 const { DefaultAzureCredential, ManagedIdentityCredential } = require('@azure/identity');
 
 function isAzureHosted() {
- # return Boolean(
+  return Boolean(
     process.env.WEBSITE_INSTANCE_ID ||
     process.env.WEBSITE_SITE_NAME ||
     process.env.IDENTITY_ENDPOINT ||
